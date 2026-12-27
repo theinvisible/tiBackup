@@ -41,6 +41,7 @@ QString statusString(backupManager::backupStatus s)
     case backupManager::backupStatus::failed:   return QStringLiteral("failed");
     case backupManager::backupStatus::finished: return QStringLiteral("finished");
     case backupManager::backupStatus::standby:  return QStringLiteral("standby");
+    case backupManager::backupStatus::warning:  return QStringLiteral("warning");
     }
     return QStringLiteral("standby");
 }

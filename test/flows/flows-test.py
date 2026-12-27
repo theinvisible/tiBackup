@@ -3,7 +3,7 @@
 # Run once: does the full SSH flow (create server -> pin host key -> job -> run ->
 # assert finished), then creates the hotplug job (the shell replugs its disk and
 # verifies the auto-run via the detail log).
-import json, os, ssl, sys, time, urllib.error, urllib.request, http.cookiejar
+import json, os, ssl, sys, time, urllib.error, urllib.request, http.cookiejar, subprocess
 
 PORT = os.environ.get("PORT", "8899")
 UUID1 = os.environ["UUID1"]          # ssh backup target (attached)
@@ -47,10 +47,35 @@ st, body = call("POST", "/api/ssh", {"name": "e2e-ssh", "host": "127.0.0.1", "po
 check(st == 200, "SSH server created (got %s)" % st)
 suuid = json.loads(body)["uuid"]
 
-st, body = call("POST", "/api/ssh/test", {"uuid": suuid})
-tr = json.loads(body) if st == 200 else {}
-check(st == 200 and tr.get("ok") is True,
-      "SSH test connection OK + host key pinned (got %s, %r)" % (st, tr.get("message")))
+SRV = {"uuid": suuid, "name": "e2e-ssh", "host": "127.0.0.1", "port": 22,
+       "username": "root", "keyfile": KEY}
+def ssh_test(**extra):
+    st, body = call("POST", "/api/ssh/test", dict({"uuid": suuid}, **extra))
+    return json.loads(body) if st == 200 else {"http": st}
+
+# Unknown host: the key is shown, but there is no login until it is confirmed.
+tr = ssh_test()
+check(tr.get("state") == "unpinned" and tr.get("ok") is False and tr.get("fingerprint"),
+      "SSH test of an unknown host asks for confirmation (%r)" % tr.get("state"))
+hostkey = tr.get("hostkey", "")
+check(ssh_test().get("state") == "unpinned", "testing alone does not pin the host key")
+tr = ssh_test(hostkey=hostkey)
+check(tr.get("state") == "ok" and tr.get("ok") is True,
+      "SSH test OK with the confirmed key (%r)" % tr.get("message"))
+check(call("PUT", "/api/ssh/" + suuid, dict(SRV, hostkey=hostkey))[0] == 200, "host key pinned by saving")
+check(ssh_test().get("ok") is True, "SSH test OK with the pinned key")
+
+# A different key: warn, no login, keep the pinned one.
+other = subprocess.check_output("rm -f /tmp/hk*; ssh-keygen -q -t ed25519 -N '' -f /tmp/hk; cut -d' ' -f1,2 /tmp/hk.pub",
+                                shell=True, text=True).strip()
+tr = ssh_test(hostkey="127.0.0.1 " + other)
+check(tr.get("state") == "mismatch" and tr.get("ok") is False and tr.get("expected"),
+      "changed host key is reported (%r)" % tr.get("state"))
+check(ssh_test().get("ok") is True, "the pinned key is untouched by that")
+
+# Option injection as root (fixed in 0.9.4)
+st, _ = call("POST", "/api/ssh/test", {"host": "127.0.0.1", "port": 22, "username": "-oProxyCommand=touch /tmp/pwned;#"})
+check(st == 400 and not os.path.exists("/tmp/pwned"), "user name starting with an ssh option is rejected (%s)" % st)
 
 # --- job that pulls /srv/testdata over SSH onto the loop-ext4 target (UUID1) --------
 sshjob = {"name": "e2e-sshjob", "device": "loop", "partition_uuid": UUID1,
@@ -69,6 +94,21 @@ for _ in range(120):
         if status not in ("running", "standby"): break
 print("  ssh job final status:", status)
 check(status == "finished", "SSH job finished (mount + rsync-over-ssh ok): %r" % status)
+
+# --- one unreadable source is enough for the job to count as failed ----------------
+badjob = {"name": "e2e-badjob", "device": "loop", "partition_uuid": UUID1,
+          "backupdirs": [{"source": "/src-data/", "dest": "%MNTBACKUPDIR%/ok"},
+                         {"source": "/does/not/exist", "dest": "%MNTBACKUPDIR%/bad"}],
+          "intervalType": 0, "pbs": False, "ssh": False}
+check(call("POST", "/api/jobs", badjob)[0] == 200, "job with a missing source created")
+call("POST", "/api/jobs/e2e-badjob/start")
+for _ in range(60):
+    time.sleep(1)
+    status = json.loads(call("GET", "/api/jobs/e2e-badjob")[1]).get("status")
+    if status not in ("running", "standby"): break
+check(status == "failed", "incomplete backup is reported as failed: %r" % status)
+mounted = json.loads(call("GET", "/api/devices/partition/" + UUID1)[1]).get("mounted")
+check(mounted is False, "drive is unmounted afterwards")
 
 # --- hotplug job: created now, RUN automatically by the shell's re-attach ----------
 hpjob = {"name": "e2e-hpjob", "device": "loop", "partition_uuid": UUID2,

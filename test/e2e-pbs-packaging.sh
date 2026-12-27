@@ -68,14 +68,16 @@ head -c 65536   /dev/urandom > "$SEED/ctroot/data/blob.bin"
 printf 'container root marker\n' > "$SEED/ctroot/etc/marker.txt"
 printf 'boot: order=scsi0\ncores: 1\nmemory: 512\nname: e2e-vm\nscsi0: local:101/vm-101-disk-0.raw,size=4M\nscsihw: virtio-scsi-pci\n' > "$SEED/vm.conf"
 printf 'arch: amd64\ncores: 1\nhostname: e2e-ct\nmemory: 512\nrootfs: local:100/vm-100-disk-0.raw,size=1G\n' > "$SEED/pct.conf"
+printf '[OPTIONS]\nenable: 1\n' > "$SEED/guest.fw"     # guests with firewall rules have a second config
 DISK_MD5=$(md5sum "$SEED/disk.raw" | cut -d' ' -f1)
 BLOB_MD5=$(md5sum "$SEED/ctroot/data/blob.bin" | cut -d' ' -f1)
 REPO_SPEC="root@pam@127.0.0.1:8007:$DS"
 docker exec -e PBS_PASSWORD="$PBS_PW" -e PBS_FINGERPRINT="$FP" "$PVE" \
-    proxmox-backup-client backup qemu-server.conf:"$SEED/vm.conf" drive-scsi0.img:"$SEED/disk.raw" \
+    proxmox-backup-client backup qemu-server.conf:"$SEED/vm.conf" fw.conf:"$SEED/guest.fw" drive-scsi0.img:"$SEED/disk.raw" \
     --backup-type vm --backup-id 101 --repository "$REPO_SPEC" >/dev/null
 docker exec -e PBS_PASSWORD="$PBS_PW" -e PBS_FINGERPRINT="$FP" "$PVE" \
-    proxmox-backup-client backup pct.conf:"$SEED/pct.conf" root.pxar:"$SEED/ctroot" \
+    proxmox-backup-client backup pct.conf:"$SEED/pct.conf" fw.conf:"$SEED/guest.fw" root.pxar:"$SEED/ctroot" \
+    --change-detection-mode metadata `# splits root.pxar into .mpxar + .ppxar` \
     --backup-type ct --backup-id 100 --repository "$REPO_SPEC" >/dev/null
 
 say "restart tiBackup daemon so the shims are on its PATH"
@@ -137,6 +139,7 @@ if [ -n "$VMA" ]; then
     rm -rf /tmp/_vv && zstd -dc "$VMA" > /tmp/_v.vma && vma extract /tmp/_v.vma /tmp/_vv >/dev/null 2>&1
     got=$(md5sum /tmp/_vv/disk-drive-scsi0.raw 2>/dev/null | cut -d" " -f1)
     [ "$got" = "$DISK_MD5" ] && echo "  PASS  VM disk byte-identical to source" || { echo "  FAIL  VM disk md5 ($got != $DISK_MD5)"; fail=1; }
+    grep -q "^scsi0:" /tmp/_vv/qemu-server.conf 2>/dev/null && [ -f /tmp/_vv/qemu-server.fw ] && echo "  PASS  VM config + firewall rules in the archive" || { echo "  FAIL  VM config or firewall rules missing"; fail=1; }
 fi
 if [ -n "$CT" ]; then
     rm -rf /tmp/_ct && mkdir /tmp/_ct && zstd -dc "$CT" | tar -xf - -C /tmp/_ct

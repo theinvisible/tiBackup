@@ -21,7 +21,7 @@ html, html[data-theme="dark"] {
   --bg:#0d1117; --surface:#151b23; --surface-2:#1b222c; --surface-3:#222b36;
   --border:#293039; --border-strong:#39424e; --text:#e6edf3; --muted:#8b949e;
   --faint:#6e7681; --accent:#3d7ef0; --accent-hover:#2f6fe0; --accent-soft:#16263f;
-  --green:#3fb950; --green-soft:#10261a; --danger:#f0626e; --danger-soft:#2a1416;
+  --green:#3fb950; --green-soft:#10261a; --danger:#f0626e; --danger-soft:#2a1416; --warn:#d29922; --warn-soft:#2b2111;
   --input:#0f141b; --shadow:0 1px 2px rgba(0,0,0,.4);
   /* legacy aliases used by component rules below */
   --bg-soft: var(--surface-2); --elev: var(--surface); --elev-2: var(--surface-3);
@@ -31,7 +31,7 @@ html[data-theme="light"] {
   --bg:#f3f4f6; --surface:#ffffff; --surface-2:#f7f8fa; --surface-3:#eef0f3;
   --border:#e2e5ea; --border-strong:#d2d7de; --text:#1b2128; --muted:#5b6470;
   --faint:#8a929d; --accent:#2563eb; --accent-hover:#1d54cf; --accent-soft:#e8f0fe;
-  --green:#1a7f37; --green-soft:#e6f4ea; --danger:#d1242f; --danger-soft:#fce8e9;
+  --green:#1a7f37; --green-soft:#e6f4ea; --danger:#d1242f; --danger-soft:#fce8e9; --warn:#9a6700; --warn-soft:#fff5d6;
   --input:#ffffff; --shadow:0 1px 2px rgba(20,30,50,.06);
   --bg-soft: var(--surface-2); --elev: var(--surface); --elev-2: var(--surface-3);
   color-scheme: light;
@@ -200,6 +200,13 @@ input:focus, select:focus, textarea:focus {
 .badge-finished::before { background: var(--green); }
 .badge-failed   { background: var(--danger-soft); color: var(--danger); }
 .badge-failed::before   { background: var(--danger); }
+.badge-warning  { background: var(--warn-soft); color: var(--warn); }
+.badge-warning::before  { background: var(--warn); }
+
+/* --- confirm a server's fingerprint / host key ----------------------------- */
+.trust-box { margin-top: .75rem; padding: .75rem; border: 1px solid var(--warn); border-radius: var(--radius-2); background: var(--warn-soft); }
+.trust-box p { margin: .4rem 0; white-space: pre-line; overflow-wrap: anywhere; }
+.trust-changed { border-color: var(--danger); background: var(--danger-soft); }
 
 @keyframes pulse {
   0%   { box-shadow: 0 0 0 0 color-mix(in oklab, var(--run) 70%, transparent); }

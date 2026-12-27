@@ -57,7 +57,8 @@ controls `tibackup-web` while an administrator is logged in can use that session
 - **rsync-based** incremental file backups, with optional checksum comparison
 - **LUKS encryption** support for backup targets
 - **Proxmox Backup Server (PBS)** integration — compatible with **PBS 3.x and 4.x**
-- **E-mail notifications** when a job finishes (SMTP)
+- **E-mail notifications** when a job finishes (SMTP), with `[OK]`, `[WARNING]` or `[FAILED]`
+  in the subject
 - **Pre/post-backup scripts** with dynamic tiBackup variables
 - **Privilege-separated web UI** — everything that talks to the network runs as its own
   unprivileged user; the root daemon opens no network port
@@ -121,6 +122,13 @@ Check the services any time with `systemctl status tibackupd tibackup-web`.
   generated pair and may stay readable by root only. `web/bind` and `web/port` control the
   listen address and port. A custom `web/docroot` must be readable for user `tibackup-web`
   and cannot be below `/home`; otherwise the packaged files are used. Restart `tibackup-web` after changing any of these.
+- **PBS and SSH servers** are only trusted once you confirm their identity: "Test
+  connection" shows the certificate fingerprint or host key of an unknown or changed server.
+  Compare it with the one on the server, confirm, and save. Until then no login is attempted.
+- **Job status:** `finished` = everything is backed up; `warning` = the data is complete, but
+  something needs attention (a script failed, the drive is still in use, files vanished during
+  the run, a guest has no backup, the mail could not be sent); `failed` = the backup did not
+  run or is incomplete.
 - Upgrades of existing installs keep their previous `web/bind` (only fresh installs
   default to `0.0.0.0`). Serving the UI over the network **without TLS is not
   recommended**, since credentials and LUKS material would travel in clear text.

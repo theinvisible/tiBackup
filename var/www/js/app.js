@@ -21,8 +21,8 @@ function blankPbs() {
   return { uuid: "", name: "", host: "", port: 8007, username: "", password: "", fingerprint: "", keyfile: "", keypass: "" };
 }
 function blankSsh() {
-  // hostkey/fingerprint are populated by "Test connection"; hostkey rides along
-  // to the save payload so a freshly pinned key is persisted on create.
+  // hostkey is set when the admin confirms the key shown by "Test connection" and
+  // rides along in the save payload; fingerprint is only for display.
   return { uuid: "", name: "", host: "", port: 22, username: "", keyfile: "", keypass: "", hostkey: "", fingerprint: "", hostkey_set: false };
 }
 
@@ -69,12 +69,12 @@ function app() {
     folderSource: "", folderDest: "", folderEditIndex: -1,
 
     // pbs
-    pbs: [], pbsEditorOpen: false, pbsForm: blankPbs(), pbsTest: "",
+    pbs: [], pbsEditorOpen: false, pbsForm: blankPbs(), pbsTest: "", pbsTrust: null,
     // pbs data used inside the job editor
     pbsDatastores: [], pbsGroups: [],
 
     // ssh
-    ssh: [], sshEditorOpen: false, sshForm: blankSsh(), sshTest: "",
+    ssh: [], sshEditorOpen: false, sshForm: blankSsh(), sshTest: "", sshTrust: null,
 
     // settings
     prefs: null,
@@ -339,9 +339,9 @@ function app() {
 
     // ---- PBS --------------------------------------------------------------
     async loadPbs() { try { this.pbs = await api.get("/api/pbs"); } catch (e) { this.pbs = []; } },
-    newPbs() { this.pbsForm = blankPbs(); this.pbsTest = ""; this.pbsEditorOpen = true; },
+    newPbs() { this.pbsForm = blankPbs(); this.pbsTest = ""; this.pbsTrust = null; this.pbsEditorOpen = true; },
     async editPbs(uuid) {
-      try { const s = await api.get("/api/pbs/" + encodeURIComponent(uuid)); s.password = ""; s.keypass = ""; this.pbsForm = s; this.pbsTest = ""; this.pbsEditorOpen = true; }
+      try { const s = await api.get("/api/pbs/" + encodeURIComponent(uuid)); s.password = ""; s.keypass = ""; this.pbsForm = s; this.pbsTest = ""; this.pbsTrust = null; this.pbsEditorOpen = true; }
       catch (e) { this.toast(e.message, "error"); }
     },
     async savePbs() {
@@ -359,22 +359,28 @@ function app() {
       try { await api.del("/api/pbs/" + encodeURIComponent(uuid)); this.toast("PBS server removed"); this.loadPbs(); }
       catch (e) { this.toast("Delete failed: " + e.message, "error"); }
     },
+    // The daemon logs in only if the server presents the fingerprint in the form. An
+    // unknown or different one is shown (pbsTrust) and adopted only when the admin
+    // confirms it: whoever answers could be somebody else after the password.
     async testPbs() {
-      this.pbsTest = "…";
+      this.pbsTest = "…"; this.pbsTrust = null;
+      const f = this.pbsForm;
       try {
-        const r = await api.post("/api/pbs/test", this.pbsForm.uuid ? { uuid: this.pbsForm.uuid } : this.pbsForm);
-        if (r.ok) {
-          // Capture the presented certificate fingerprint so the admin can pin it
-          // (trust on first use); saving the form persists it. PBS backups now
-          // require a pinned fingerprint, so this is the way to establish trust.
-          if (r.fingerprint) this.pbsForm.fingerprint = r.fingerprint;
-          this.pbsTest = (r.verified === false)
-            ? "Connection OK but fingerprint MISMATCH — verify the server!"
-            : "Connection OK (" + r.status + ") — fingerprint captured";
+        const r = await api.post("/api/pbs/test", f.uuid ? { uuid: f.uuid, fingerprint: f.fingerprint } : f);
+        if (r.state === "unpinned" || r.state === "mismatch") {
+          this.pbsTest = "";
+          this.pbsTrust = { changed: r.state === "mismatch", expected: r.expected, fingerprint: r.fingerprint };
+        } else if (r.ok) {
+          this.pbsTest = "Connection OK (" + r.status + ")";
         } else {
-          this.pbsTest = "Failed (" + r.status + ")";
+          this.pbsTest = r.state === "error" ? "Failed: no secure connection to the server" : "Failed (" + r.status + ")";
         }
       } catch (e) { this.pbsTest = "Failed: " + e.message; }
+    },
+    async trustPbs() {
+      this.pbsForm.fingerprint = this.pbsTrust.fingerprint;
+      await this.testPbs();
+      if (!this.pbsTrust) this.pbsTest += " — Save to keep the fingerprint";
     },
     // job-editor PBS helpers
     async loadDatastores() {
@@ -397,12 +403,12 @@ function app() {
 
     // ---- SSH --------------------------------------------------------------
     async loadSsh() { try { this.ssh = await api.get("/api/ssh"); } catch (e) { this.ssh = []; } },
-    newSsh() { this.sshForm = blankSsh(); this.sshTest = ""; this.sshEditorOpen = true; },
+    newSsh() { this.sshForm = blankSsh(); this.sshTest = ""; this.sshTrust = null; this.sshEditorOpen = true; },
     async editSsh(uuid) {
       try {
         const s = await api.get("/api/ssh/" + encodeURIComponent(uuid));
         s.keypass = ""; s.hostkey = ""; s.fingerprint = "";
-        this.sshForm = s; this.sshTest = ""; this.sshEditorOpen = true;
+        this.sshForm = s; this.sshTest = ""; this.sshTrust = null; this.sshEditorOpen = true;
       } catch (e) { this.toast(e.message, "error"); }
     },
     async saveSsh() {
@@ -420,21 +426,26 @@ function app() {
       try { await api.del("/api/ssh/" + encodeURIComponent(uuid)); this.toast("SSH server removed"); this.loadSsh(); }
       catch (e) { this.toast("Delete failed: " + e.message, "error"); }
     },
+    // Same procedure as testPbs(), with the SSH host key.
     async testSsh() {
-      this.sshTest = "…";
+      this.sshTest = "…"; this.sshTrust = null;
+      const f = this.sshForm;
       try {
-        const r = await api.post("/api/ssh/test", this.sshForm.uuid ? { uuid: this.sshForm.uuid } : this.sshForm);
-        if (r.ok) {
-          this.sshTest = "Connection OK — host key captured";
-          // Carry the captured key into the save payload so a new server persists
-          // it on create; existing servers were already pinned server-side.
-          this.sshForm.hostkey = r.hostkey || "";
-          this.sshForm.fingerprint = r.fingerprint || "";
-          this.loadSsh();
+        const r = await api.post("/api/ssh/test", f.uuid ? { uuid: f.uuid, hostkey: f.hostkey } : f);
+        if (r.state === "unpinned" || r.state === "mismatch") {
+          this.sshTest = "";
+          this.sshTrust = { changed: r.state === "mismatch", expected: r.expected || "", fingerprint: r.fingerprint, hostkey: r.hostkey };
         } else {
-          this.sshTest = "Failed" + (r.message ? ": " + r.message : "");
+          this.sshTest = r.ok ? "Connection OK" : "Failed" + (r.message ? ": " + r.message : "");
+          this.sshForm.fingerprint = r.fingerprint || "";
         }
       } catch (e) { this.sshTest = "Failed: " + e.message; }
+    },
+    async trustSsh() {
+      // Goes along in the save payload; a saved server keeps its old key until then.
+      this.sshForm.hostkey = this.sshTrust.hostkey;
+      await this.testSsh();
+      if (!this.sshTrust) this.sshTest += " — Save to keep the host key";
     },
     // job-editor SSH helpers
     sshHasTarget(uuid) { return this.job.ssh_targets.some((t) => t.server_uuid === uuid); },

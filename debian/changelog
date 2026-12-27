@@ -1,3 +1,19 @@
+tibackup (0.9.4) unstable; urgency=medium
+
+  * Dashboard and API show the real outcome of a backup: "failed" as soon as anything
+    was not backed up completely, the new "warning" if the data is complete but
+    something else needs attention. See tibackuplib 0.9.4 for this and for the fixes
+    to notification mails and PBS archives.
+  * Security: jobs, SSH servers and paths are checked before they are saved. Values
+    that ssh or rsync would take for an option are rejected; they allowed anyone
+    logged in to the web UI to run commands as root.
+  * Security: "Test connection" for PBS and SSH servers no longer trusts whoever
+    answers. An unknown or changed certificate or host key is shown for comparison,
+    and no password or login is sent until you confirm it. It is stored when you save
+    the server. Servers that are already set up keep working without any changes.
+
+ -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 22:00:00 +0100
+
 tibackup (0.9.3) unstable; urgency=medium
 
   * Security: the web UI no longer runs as root. Everything that talks to the

@@ -37,7 +37,9 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <memory>
 #include <stdexcept>
 
+#include "backupmanager.h"
 #include "ipc/frame.h"
+#include "ticonf.h"
 #include "webserver/apidispatcher.h"
 #include "webserver/auth/sessionstore.h"
 #include "webserver/ipcserver.h"
@@ -241,7 +243,7 @@ private:
 private slots:
     void initTestCase()
     {
-        m_server = std::make_unique<IpcServer>(nullptr);
+        m_server = std::make_unique<IpcServer>(new backupManager(this));
         QVERIFY(m_server->isListening());
     }
 
@@ -298,6 +300,59 @@ private slots:
         QCOMPARE(c.request("GET", "/api/jobs", token).header["status"].toInt(), 401);
         appendLog("second");
         QCOMPARE(c.read().header["type"].toString(), "unsubscribed");
+    }
+
+    // Values that ssh or rsync, both run by root, would take for an option.
+    void hostileInputIsNotSaved()
+    {
+        Conn c;
+        c.read();   // hello
+        const Frame login = c.request("POST", "/api/auth/login", {}, {}, "{\"password\":\"unit-test-pw\"}");
+        QCOMPARE(login.header["status"].toInt(), 200);
+        const QString token = login.header["session"].toObject()["token"].toString();
+        const QString csrf  = QJsonDocument::fromJson(login.body).object()["csrf"].toString();
+        const auto status = [&](const QString &method, const QString &path, const QJsonObject &body) {
+            return c.request(method, path, token, csrf, QJsonDocument(body).toJson()).header["status"].toInt();
+        };
+        const auto count = [&](const QString &path) {
+            return QJsonDocument::fromJson(c.request("GET", path, token).body).array().size();
+        };
+
+        const auto ssh = [](const QString &host, const QString &user, const QString &hostkey = {}) {
+            return QJsonObject{{"name", "s"}, {"host", host}, {"username", user}, {"port", 1}, {"hostkey", hostkey}};
+        };
+        for(const QString &path : {QStringLiteral("/api/ssh"), QStringLiteral("/api/ssh/test")})
+        {
+            QCOMPARE(status("POST", path, ssh("h", "-oProxyCommand=touch /tmp/pwned;#")), 400);
+            QCOMPARE(status("POST", path, ssh("-oProxyCommand=x", "root")), 400);
+            QCOMPARE(status("POST", path, ssh("h", "root", "@cert-authority * ssh-rsa AAAA")), 400);
+        }
+        QCOMPARE(count("/api/ssh"), 0);
+
+        const auto job = [](const QString &src, const QString &dst) {
+            return QJsonObject{{"name", "j"}, {"backupdirs", QJsonArray{QJsonObject{{"source", src}, {"dest", dst}}}}};
+        };
+        QCOMPARE(status("POST", "/api/jobs", job("-esh -c 'touch /tmp/pwned'", "h:/")), 400);
+        QCOMPARE(status("POST", "/api/jobs", job("/srv", "h:/")), 400);
+        QCOMPARE(count("/api/jobs"), 0);
+        QCOMPARE(status("POST", "/api/jobs", job("/srv", "%MNTBACKUPDIR%/srv")), 200);
+        QCOMPARE(status("PUT", "/api/jobs/j", job("--rsh=x", "%MNTBACKUPDIR%/srv")), 400);
+        QCOMPARE(count("/api/jobs"), 1);
+
+        // A rejected path must not take half of the request with it.
+        QCOMPARE(status("PUT", "/api/prefs", {{"debug", true}, {"paths", QJsonObject{{"logs", "relative"}}}}), 400);
+        QCOMPARE(QJsonDocument::fromJson(c.request("GET", "/api/prefs", token).body).object()["debug"].toBool(), false);
+
+        // Testing a server never changes what is stored for it.
+        const QString key = "h ssh-ed25519 AAAA";
+        const Frame created = c.request("POST", "/api/ssh", token, csrf, QJsonDocument(ssh("127.0.0.1", "root", key)).toJson());
+        QCOMPARE(created.header["status"].toInt(), 200);
+        const QString uuid = QJsonDocument::fromJson(created.body).object()["uuid"].toString();
+        const Frame test = c.request("POST", "/api/ssh/test", token, csrf,
+                                     QJsonDocument(QJsonObject{{"uuid", uuid}, {"hostkey", "h ssh-ed25519 BBBB"}}).toJson());
+        QCOMPARE(test.header["status"].toInt(), 200);
+        QCOMPARE(QJsonDocument::fromJson(test.body).object()["state"].toString(), "error");   // nobody on port 1
+        QCOMPARE(tiConfSSHServers::instance()->getItemByUuid(uuid)->hostkey, key);
     }
 
     void misbehavingPeersAreDropped()

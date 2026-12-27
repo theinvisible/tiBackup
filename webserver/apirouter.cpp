@@ -89,7 +89,7 @@ bool validIdentifier(const QString &s)
 {
     if(s.isEmpty() || s.size() > 128)
         return false;
-    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9._-]+$"));
+    static const QRegularExpression re(QStringLiteral("\\A[A-Za-z0-9._-]+\\z"));
     if(!re.match(s).hasMatch())
         return false;
     return s != QLatin1String(".") && s != QLatin1String("..");
@@ -100,14 +100,14 @@ bool validIdentifier(const QString &s)
 // them to known types and safe characters and reject anything else at save time.
 bool validPbsBackupId(const QString &s)
 {
-    static const QRegularExpression re(QStringLiteral("^(vm|ct|host)/[A-Za-z0-9._-]+$"));
+    static const QRegularExpression re(QStringLiteral("\\A(vm|ct|host)/[A-Za-z0-9_][A-Za-z0-9._-]*\\z"));
     return re.match(s).hasMatch();
 }
 
 // PBServer uuids (QUuid without braces) likewise become file names on disk.
 bool validUuid(const QString &s)
 {
-    static const QRegularExpression re(QStringLiteral("^[0-9a-fA-F-]{8,64}$"));
+    static const QRegularExpression re(QStringLiteral("\\A[0-9a-fA-F-]{8,64}\\z"));
     return re.match(s).hasMatch();
 }
 
@@ -136,6 +136,31 @@ ApiResponse errResp(const QString &msg, StatusCode status)
 
 ApiResponse unauthorized() { return errResp(QStringLiteral("authentication required"), StatusCode::Unauthorized); }
 ApiResponse forbidden()    { return errResp(QStringLiteral("forbidden"), StatusCode::Forbidden); }
+
+// Everything but the name of a job that is about to be saved. Empty = fine.
+QString jobError(const tiBackupJob &job)
+{
+    if(job.pbs)
+        for(const QString &id : job.pbs_backup_ids)
+            if(!validPbsBackupId(id))
+                return QStringLiteral("invalid PBS backup id (expected vm/<id>, ct/<id> or host/<id>)");
+    for(const QString &s : { job.scriptBeforeBackup, job.scriptAfterBackup })
+        if(!s.isEmpty() && TiBackupLib::confineToScriptsDir(s).isEmpty())
+            return QStringLiteral("script path must be inside the configured scripts directory");
+    QString err;
+    return job.isValid(&err) ? QString() : err;
+}
+
+// Fields of an SSH server that is about to be saved or tested. Empty = fine.
+QString sshServerError(const SSHServer &srv)
+{
+    QString err;
+    if(!srv.isValid(&err))
+        return err;
+    if(!srv.hostkey.isEmpty() && !sshClient::validHostKey(srv.hostkey))
+        return QStringLiteral("invalid SSH host key");
+    return QString();
+}
 
 ApiResponse okResp()
 {
@@ -275,6 +300,7 @@ QString statusToString(backupManager::backupStatus s)
     case backupManager::backupStatus::failed:   return QStringLiteral("failed");
     case backupManager::backupStatus::finished: return QStringLiteral("finished");
     case backupManager::backupStatus::standby:  return QStringLiteral("standby");
+    case backupManager::backupStatus::warning:  return QStringLiteral("warning");
     }
     return QStringLiteral("standby");
 }
@@ -763,6 +789,12 @@ void ApiRouter::registerWriteRoutes()
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const QJsonObject b = parseBody(req);
+        const QStringList pathKeys{ QStringLiteral("backupjobs"), QStringLiteral("pbservers"), QStringLiteral("logs") };
+        // Check first, so that a rejected request changes nothing.
+        const QJsonObject newPaths = b["paths"].toObject();
+        for(const QString &k : pathKeys)
+            if(newPaths.contains(k) && !tiBackupJob::isValidSource(newPaths[k].toString()))
+                return errResp(QStringLiteral("paths/%1 must be an absolute path").arg(k), StatusCode::BadRequest);
         tiConfMain cfg;
         if(b.contains("debug"))
         {
@@ -776,11 +808,9 @@ void ApiRouter::registerWriteRoutes()
             // root for pre/post-backup scripts; letting the web layer move it would let
             // a session redirect script writes/reads to an arbitrary directory. The
             // scripts directory can only be changed by a root admin in main.conf.
-            const QJsonObject p = b["paths"].toObject();
-            for(const QString &k : {QStringLiteral("backupjobs"), QStringLiteral("pbservers"),
-                                    QStringLiteral("logs")})
-                if(p.contains(k))
-                    cfg.setValue("paths/" + k, p[k].toString());
+            for(const QString &k : pathKeys)
+                if(newPaths.contains(k))
+                    cfg.setValue("paths/" + k, newPaths[k].toString());
         }
         if(b.contains("smtp"))
         {
@@ -860,15 +890,9 @@ void ApiRouter::registerWriteRoutes()
         if(!validIdentifier(job.name))
             return errResp(QStringLiteral("invalid job name (allowed: letters, digits, . _ -)"),
                            StatusCode::BadRequest);
-        if(job.pbs)
-            for(const QString &id : job.pbs_backup_ids)
-                if(!validPbsBackupId(id))
-                    return errResp(QStringLiteral("invalid PBS backup id (expected vm/<id>, ct/<id> or host/<id>)"),
-                                   StatusCode::BadRequest);
-        for(const QString &s : { job.scriptBeforeBackup, job.scriptAfterBackup })
-            if(!s.isEmpty() && confineToScripts(s).isEmpty())
-                return errResp(QStringLiteral("script path must be inside the configured scripts directory"),
-                               StatusCode::BadRequest);
+        const QString err = jobError(job);
+        if(!err.isEmpty())
+            return errResp(err, StatusCode::BadRequest);
         tiConfBackupJobs jobs;
         if(jobs.getJobByName(job.name))
             return errResp(QStringLiteral("a job with that name already exists"), StatusCode::Conflict);
@@ -884,15 +908,9 @@ void ApiRouter::registerWriteRoutes()
         if(!validIdentifier(name))
             return errResp(QStringLiteral("invalid job name"), StatusCode::BadRequest);
         tiBackupJob job = jsonmap::jobFromJson(parseBody(req));
-        if(job.pbs)
-            for(const QString &id : job.pbs_backup_ids)
-                if(!validPbsBackupId(id))
-                    return errResp(QStringLiteral("invalid PBS backup id (expected vm/<id>, ct/<id> or host/<id>)"),
-                                   StatusCode::BadRequest);
-        for(const QString &s : { job.scriptBeforeBackup, job.scriptAfterBackup })
-            if(!s.isEmpty() && confineToScripts(s).isEmpty())
-                return errResp(QStringLiteral("script path must be inside the configured scripts directory"),
-                               StatusCode::BadRequest);
+        const QString err = jobError(job);
+        if(!err.isEmpty())
+            return errResp(err, StatusCode::BadRequest);
         tiConfBackupJobs jobs;
         if(!jobs.getJobByName(name))
             return errResp(QStringLiteral("job not found"), StatusCode::NotFound);
@@ -984,13 +1002,21 @@ void ApiRouter::registerWriteRoutes()
         return okResp();
     });
 
-    // POST /api/pbs/test ------------------------------------------------------
+    // POST /api/pbs/test {uuid[, fingerprint]} or {host, port, username, password, fingerprint}
+    // Logs in only if the server presents the expected certificate; otherwise nothing
+    // is sent to it and "state" asks the admin to compare the fingerprint:
+    //   ok        certificate is the expected one; "ok"/"status" tell how the login went
+    //   unpinned  no fingerprint is known yet
+    //   mismatch  the certificate is not the expected one
+    //   error     no TLS connection
+    // A fingerprint in the request (one the admin has just confirmed) takes precedence
+    // over the stored one. Nothing is saved here.
     m_dispatcher->route("/api/pbs/test", Method::Post,
         [this](const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         if(!csrfOk(req))   return QtConcurrent::run([]{ return forbidden(); });
         const QJsonObject b = parseBody(req);
-        QString host, user, pass, expectedFp;
+        QString host, user, pass, pinnedFp;
         int port = 8007;
         // Test an existing, saved server by uuid; otherwise test the inline
         // host/user/pass from the form. The "Add server" form always carries a
@@ -1003,7 +1029,7 @@ void ApiRouter::registerWriteRoutes()
             std::optional<PBServer> s = tiConfPBServers::instance()->getItemByUuid(uuid);
             if(!s) return QtConcurrent::run([]{ return errResp(QStringLiteral("server not found"), StatusCode::NotFound); });
             host = s->host; port = s->port; user = s->username; pass = s->password;
-            expectedFp = s->fingerprint;
+            pinnedFp = s->fingerprint;
         }
         else
         {
@@ -1011,28 +1037,34 @@ void ApiRouter::registerWriteRoutes()
             port = b["port"].toInt(8007);
             user = b["username"].toString();
             pass = b["password"].toString();
-            expectedFp = b["fingerprint"].toString();
         }
+        const QString confirmedFp = b["fingerprint"].toString();
+        const QString expectedFp  = confirmedFp.isEmpty() ? pinnedFp : confirmedFp;
         // The PBS auth blocks on a nested event loop; run it off the main thread and
         // return a QFuture so the scheduler/other requests keep being served. Capture
         // only values (never req/this): the request may be gone before this runs.
         return QtConcurrent::run([host, port, user, pass, expectedFp]() -> ApiResponse {
             pbsClient *c = pbsClient::instanceUnique();
-            // Capture mode fetches the cert even when nothing is pinned yet, so the UI
-            // can show the fingerprint for the admin to pin (trust on first use). If a
-            // fingerprint is already provided we also verify against it.
             c->setCaptureMode(true);
-            if(!expectedFp.isEmpty())
-                c->setExpectedFingerprint(expectedFp);
+            c->setExpectedFingerprint(expectedFp);
             const HttpStatus::Code code = c->auth(host, port, user, pass);
             const QString presented = c->capturedFingerprint();
             delete c;   // deterministic teardown (no persistent event loop on this pool thread)
+
+            QString state = QStringLiteral("ok");
+            if(presented.isEmpty())
+                state = QStringLiteral("error");
+            else if(expectedFp.isEmpty())
+                state = QStringLiteral("unpinned");
+            else if(!pbsClient::fingerprintMatches(presented, expectedFp))
+                state = QStringLiteral("mismatch");
+
             QJsonObject o;
-            o["ok"]          = HttpStatus::isSuccessful(code);
+            o["ok"]          = state == QLatin1String("ok") && HttpStatus::isSuccessful(code);
+            o["state"]       = state;
             o["status"]      = static_cast<int>(code);
             o["fingerprint"] = presented;
-            if(!expectedFp.isEmpty())
-                o["verified"] = !presented.isEmpty() && pbsClient::fingerprintMatches(presented, expectedFp);
+            o["expected"]    = expectedFp;
             return jsonResp(o);
         });
     });
@@ -1094,6 +1126,9 @@ void ApiRouter::registerWriteRoutes()
         // that isn't a plain uuid so it can't traverse out of the sshservers dir.
         if(!validUuid(srv.uuid))
             return errResp(QStringLiteral("invalid server id"), StatusCode::BadRequest);
+        const QString err = sshServerError(srv);
+        if(!err.isEmpty())
+            return errResp(err, StatusCode::BadRequest);
         tiConfSSHServers::instance()->saveItem(srv);
         QJsonObject o;
         o["ok"]   = true;
@@ -1115,6 +1150,9 @@ void ApiRouter::registerWriteRoutes()
         srv.uuid = uuid;
         if(srv.keypass.isEmpty()) srv.keypass = existing->keypass;
         if(srv.hostkey.isEmpty()) srv.hostkey = existing->hostkey;
+        const QString err = sshServerError(srv);
+        if(!err.isEmpty())
+            return errResp(err, StatusCode::BadRequest);
         tiConfSSHServers::instance()->saveItem(srv);
         return okResp();
     });
@@ -1131,10 +1169,12 @@ void ApiRouter::registerWriteRoutes()
         return okResp();
     });
 
-    // POST /api/ssh/test ------------------------------------------------------
-    // Tests public-key auth and captures the host key. For an existing server
-    // (uuid set) the freshly captured key is pinned immediately; for a new one
-    // the key + fingerprint are returned so the client can save them.
+    // POST /api/ssh/test {uuid[, hostkey]} or the fields of a new server
+    // Same idea as /api/pbs/test: public-key auth is only tried against a host whose key
+    // is the expected one. "state" is ok | unpinned | mismatch | error; "hostkey" and
+    // "fingerprint" are what the server presents, "expected" is the fingerprint of the
+    // key that was expected. A hostkey in the request (one the admin has just confirmed)
+    // takes precedence over the stored one. Nothing is saved here.
     m_dispatcher->route("/api/ssh/test", Method::Post,
         [this](const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
@@ -1147,27 +1187,38 @@ void ApiRouter::registerWriteRoutes()
             std::optional<SSHServer> s = tiConfSSHServers::instance()->getItemByUuid(uuid);
             if(!s) return QtConcurrent::run([]{ return errResp(QStringLiteral("server not found"), StatusCode::NotFound); });
             srv = *s;
+            if(!b["hostkey"].toString().isEmpty())
+                srv.hostkey = b["hostkey"].toString();
         }
         else
         {
             srv = jsonmap::sshServerFromJson(b);
         }
+        const QString err = sshServerError(srv);
+        if(!err.isEmpty())
+            return QtConcurrent::run([err]{ return errResp(err, StatusCode::BadRequest); });
         // sshClient::test() blocks on ssh-keyscan/ssh (up to ~20s each) via
         // QProcess::waitForFinished, which would freeze the main loop; run it off-thread.
-        return QtConcurrent::run([srv, uuid]() mutable -> ApiResponse {
+        return QtConcurrent::run([srv]() -> ApiResponse {
             const sshClient::TestResult tr = sshClient::test(srv);
+
+            QString state = QStringLiteral("ok");
+            if(tr.hostkey.isEmpty())
+                state = QStringLiteral("error");
+            else if(srv.hostkey.isEmpty())
+                state = QStringLiteral("unpinned");
+            else if(!sshClient::hostKeysMatch(srv.hostkey, tr.hostkey))
+                state = QStringLiteral("mismatch");
+
             QJsonObject o;
             o["ok"]          = tr.ok;
+            o["state"]       = state;
             o["fingerprint"] = tr.fingerprint;
             o["hostkey"]     = tr.hostkey;
+            if(state == QLatin1String("mismatch"))
+                o["expected"] = sshClient::keyFingerprint(srv.hostkey);
             if(!tr.ok)
                 o["message"] = tr.message;
-            if(tr.ok && !uuid.isEmpty() && !tr.hostkey.isEmpty())
-            {
-                srv.uuid = uuid;
-                srv.hostkey = tr.hostkey;
-                tiConfSSHServers::instance()->saveItem(srv);   // config singleton is mutex-protected (Prio-1)
-            }
             return jsonResp(o);
         });
     });

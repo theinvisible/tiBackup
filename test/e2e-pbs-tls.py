@@ -6,17 +6,19 @@ Before this fix the PBS client ignored *all* SSL errors, so PBS auth (with the
 admin password) and every REST call were MITM-able. Now the client verifies the
 presented leaf certificate against a pinned SHA-256 fingerprint and fails closed
 when nothing is pinned. "Test connection" captures the fingerprint (trust on
-first use) so an admin can pin it.
+first use) so an admin can compare and pin it.
 
 This script drives the running tiBackup daemon's HTTP API against a throwaway
 mock PBS (test/mock-pbs.py) with a self-signed cert, and asserts:
 
   1. datastores with NO pinned fingerprint  -> rejected (fail closed)
-  2. "Test connection"                       -> returns the presented fingerprint
+  2. "Test connection"                       -> state "unpinned", returns the presented
+                                                fingerprint, and the PBS never sees the password
   3. captured fingerprint == the mock cert's actual SHA-256
   4. datastores with the CORRECT fingerprint -> succeed
   5. datastores with a WRONG fingerprint     -> rejected
-  6. "Test connection" with a wrong pin      -> ok but verified:false
+  6. "Test connection" with a wrong pin      -> state "mismatch", password not sent
+  7. "Test connection" with the confirmed fingerprint in the request -> logs in
 
 Preconditions:
   * the daemon is running and reachable at BASE_URL
@@ -89,7 +91,11 @@ def main():
         [sys.executable, os.path.join(HERE, "mock-pbs.py"), "--cert", cert, "--key", key,
          "--host", MOCK_HOST, "--port", str(MOCK_PORT),
          "--user", "root@pam", "--password", "test-pbs-pw"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=open(os.path.join(tmp, "mock.log"), "w"), stderr=subprocess.DEVNULL)
+    # The mock logs every request it can read; with the TLS handshake refused, none arrives.
+    def logins():
+        with open(os.path.join(tmp, "mock.log")) as f:
+            return f.read().count("/access/ticket")
     uuid = None
     try:
         time.sleep(1.0)
@@ -114,7 +120,10 @@ def main():
 
         # 2/3) test connection captures the presented fingerprint
         st, txt = call("POST", "/api/pbs/test", {"uuid": uuid})
-        got_fp = json.loads(txt).get("fingerprint", "")
+        r = json.loads(txt)
+        got_fp = r.get("fingerprint", "")
+        check(r.get("state") == "unpinned" and r.get("ok") is False, "test asks to confirm an unknown server")
+        check(logins() == 0, "no password was sent to the unconfirmed server")
         check(bool(got_fp), "test connection returns a fingerprint")
         check(_norm(got_fp) == _norm(real_fp),
               "captured fingerprint matches the mock certificate")
@@ -136,10 +145,17 @@ def main():
         st, _ = call("GET", f"/api/pbs/{uuid}/datastores")
         check(st == 502, "datastores rejected with a wrong pin (502)")
 
-        # 6) test with the wrong pin -> ok but verified:false
+        # 6) test with the wrong pin -> mismatch, nothing sent
+        before = logins()
         st, txt = call("POST", "/api/pbs/test", {"uuid": uuid})
-        check(json.loads(txt).get("verified") is False,
-              "test reports verified:false against a wrong pin")
+        r = json.loads(txt)
+        check(r.get("state") == "mismatch" and r.get("ok") is False, "test reports a mismatch against a wrong pin")
+        check(logins() == before, "no password was sent on a mismatch")
+
+        # 7) the fingerprint the admin has just confirmed wins over the stored one
+        r = json.loads(call("POST", "/api/pbs/test", {"uuid": uuid, "fingerprint": got_fp})[1])
+        check(r.get("state") == "ok" and r.get("ok") is True and logins() == before + 1,
+              "test logs in with the confirmed fingerprint")
     finally:
         if uuid:
             call("DELETE", f"/api/pbs/{uuid}")
