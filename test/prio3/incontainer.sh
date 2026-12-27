@@ -19,7 +19,7 @@ apt-get install -y --no-install-recommends -qq \
   qt6-base-dev qt6-base-dev-tools qt6-httpserver-dev qt6-websockets-dev qt6-tools-dev \
   libpoco-dev libudev-dev libblkid-dev uuid-dev \
   ca-certificates adduser rsync openssh-client openssl \
-  logrotate systemd curl python3 >/tmp/apt.log 2>&1 || { echo "APT FAILED"; tail -30 /tmp/apt.log; exit 1; }
+  logrotate systemd curl python3 iproute2 procps >/tmp/apt.log 2>&1 || { echo "APT FAILED"; tail -30 /tmp/apt.log; exit 1; }
 
 echo "########## 2. seed a pre-0.9 install: logs under /etc/tibackup/logs ##########"
 # Simulate an older install whose logs live in the /etc config tree; the postinst
@@ -51,6 +51,8 @@ chk '[ -f /var/log/tibackup/somejob/2019-01-01_00-00_0.log ]'              "lega
 chk '[ -f /var/log/tibackup/tibackup.log ]'                                "legacy tibackup.log moved to /var/log/tibackup"
 chk '[ ! -e /etc/tibackup/logs ]'                                          "old /etc/tibackup/logs removed"
 
+chk 'getent passwd tibackup-web >/dev/null'                                "postinst created user tibackup-web"
+
 echo "########## 6. systemd unit + logrotate + tmpfiles ##########"
 UNIT=/usr/lib/systemd/system/tibackupd.service
 chk '[ -f "'"$UNIT"'" ]' "systemd unit installed"
@@ -62,6 +64,9 @@ if command -v systemd-analyze >/dev/null; then
   REAL=$(printf '%s\n' "$OUT" | grep -viE "systemd-udevd\.service|Failed to create .*/start:" | grep -vE '^[[:space:]]*$' || true)
   if [ -z "$REAL" ]; then pass "systemd-analyze verify (directives valid)"; else fail "systemd-analyze verify"; printf '%s\n' "$REAL" | sed 's/^/    /'; fi
   # Match ACTIVE directives (line start), not the omitted-directives comment block.
+  OUT=$(systemd-analyze verify /usr/lib/systemd/system/tibackup-web.service 2>&1 || true)
+  REAL=$(printf '%s\n' "$OUT" | grep -viE "systemd-udevd\.service|Failed to create .*/start:" | grep -vE '^[[:space:]]*$' || true)
+  if [ -z "$REAL" ]; then pass "systemd-analyze verify tibackup-web"; else fail "systemd-analyze verify tibackup-web"; printf '%s\n' "$REAL" | sed 's/^/    /'; fi
   grep -qE "^ProtectSystem=true" "$UNIT" && pass "ProtectSystem present" || fail "ProtectSystem present"
   grep -qE "^[[:space:]]*NoNewPrivileges=" "$UNIT" && fail "NoNewPrivileges must NOT be an active directive (breaks sudo)" || pass "NoNewPrivileges correctly absent (only in the omitted-list comment)"
 else
@@ -78,12 +83,48 @@ echo "########## 7. start the installed daemon ##########"
 export TIBACKUP_WEB_PORT=8899
 TIBACKUP_WEB_PORT=8899 TIBACKUP_WEB_DOCROOT=/var/lib/tibackup/www /usr/bin/tiBackup >/tmp/daemon.log 2>&1 &
 DPID=$!
+# The web UI is a process of its own. systemd starts it in a real install; here we do,
+# as the user the postinst created. It waits for the daemon's socket by itself.
+runuser -u tibackup-web -- /usr/lib/tibackup/tibackup-web >/tmp/web.log 2>&1 &
 for i in $(seq 1 30); do
   curl -sk -o /dev/null "https://127.0.0.1:8899/api/auth/status" 2>/dev/null && break
   kill -0 $DPID 2>/dev/null || { echo "daemon died:"; cat /tmp/daemon.log; exit 1; }
   sleep 1
 done
 chk '[ -f /var/log/tibackup/tibackup.log ]' "daemon writes tibackup.log under /var/log/tibackup"
+
+echo "########## 7b. privilege separation: web UI process vs. root daemon ##########"
+WPID=$(pgrep -x tibackup-web)
+SOCK=/run/tibackup/web.sock
+chk '[ "$(ps -o user:20= -p $WPID | tr -d " ")" = tibackup-web ]'  "web UI process runs as tibackup-web"
+chk '! id -nG tibackup-web | tr " " "\n" | grep -qx tibackup'                    "tibackup-web is not in the script user's group"
+# By uid: without CAP_SYS_PTRACE ss cannot name other users' processes. ss prints no
+# uid at all for sockets owned by root.
+WUID=$(id -u tibackup-web); LISTEN=$(ss -ltneH)
+chk 'echo "$LISTEN" | grep ":8899 " | grep -q "uid:$WUID "'        "tibackup-web owns the TCP listener"
+chk '! echo "$LISTEN" | grep -v "uid:"'                            "nothing running as root listens on TCP"
+chk '[ "$(stat -c "%U:%G %a" $SOCK)" = "root:tibackup-web 660" ]'  "socket is root:tibackup-web 0660"
+chk '! ldd /usr/bin/tiBackup | grep -q HttpServer' "root daemon does not link the HTTP server"
+for f in /etc/tibackup/main.conf /etc/tibackup/pki/tibackup-web.key /var/log/tibackup/tibackup.log; do
+  chk "[ -f $f ] && ! runuser -u tibackup-web -- cat $f >/dev/null 2>&1" "tibackup-web cannot read $f"
+done
+# Prints the first bytes the daemon sends to a new peer: HELLO, REJECTED or DENIED.
+cat > /tmp/peer.py <<'EOP'
+import socket
+s = socket.socket(socket.AF_UNIX); s.settimeout(5)
+try: s.connect("/run/tibackup/web.sock")
+except PermissionError: print("DENIED")
+else:
+    try: print("HELLO" if s.recv(16) else "REJECTED")
+    except ConnectionResetError: print("REJECTED")
+EOP
+chmod 644 /tmp/peer.py
+chk '[ "$(runuser -u tibackup-web -- python3 /tmp/peer.py)" = HELLO ]'  "socket accepts tibackup-web"
+chk '[ "$(runuser -u tibackup -- python3 /tmp/peer.py)" = DENIED ]'     "socket denies the script user"
+chk '[ "$(runuser -u nobody -- python3 /tmp/peer.py)" = DENIED ]'       "socket denies nobody"
+# root passes the file permissions, so this one exercises the peer-credential check.
+chk '[ "$(python3 /tmp/peer.py)" = REJECTED ]'                          "peer-credential check rejects any other uid"
+chk '! /usr/lib/tibackup/tibackup-web 2>/dev/null'                      "tibackup-web refuses to run as root"
 
 echo "########## 8. web hardening: SMTP write-only, From, CSP header, cookie ##########"
 python3 /test/api-test.py || RC=1
@@ -108,12 +149,15 @@ sed -i 's#^logs=/var/log/tibackup#logs=/etc/tibackup/logs#' /etc/tibackup/main.c
 echo "  before: $(sed -n 's/^logs=//p' /etc/tibackup/main.conf | head -1)"
 TIBACKUP_WEB_PORT=8899 TIBACKUP_WEB_DOCROOT=/var/lib/tibackup/www /usr/bin/tiBackup >/tmp/daemon2.log 2>&1 &
 DPID2=$!
+# The web UI is a process of its own. systemd starts it in a real install; here we do,
+# as the user the postinst created. It waits for the daemon's socket by itself.
+runuser -u tibackup-web -- /usr/lib/tibackup/tibackup-web >/tmp/web2.log 2>&1 &
 for i in $(seq 1 30); do curl -sk -o /dev/null "https://127.0.0.1:8899/api/auth/status" 2>/dev/null && break; sleep 1; done
 AFTER=$(sed -n 's/^logs=//p' /etc/tibackup/main.conf | head -1)
 echo "  after:  $AFTER"
 chk '[ "'"$AFTER"'" = "/var/log/tibackup" ]' "paths/logs migrated off /etc on daemon start"
 kill $DPID2 2>/dev/null || true
 
-if [ $RC -ne 0 ]; then echo "--- daemon.log tail ---"; tail -20 /tmp/daemon.log; fi
+if [ $RC -ne 0 ]; then echo "--- daemon.log tail ---"; tail -20 /tmp/daemon.log; echo "--- web.log tail ---"; tail -20 /tmp/web.log; fi
 echo "########## RESULT: $([ $RC -eq 0 ] && echo PASS || echo FAIL) ##########"
 exit $RC

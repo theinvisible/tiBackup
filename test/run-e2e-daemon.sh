@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# tiBackup E2E test-daemon launcher (runs the daemon as root).
+# tiBackup E2E test-daemon launcher (runs the daemon as root, its web UI as a
+# normal user).
 #
 # Why this exists: the real mount/umount/backup code path calls mount(8) /
 # cryptsetup(8) directly as its own uid, so exercising it end-to-end requires the
@@ -23,13 +24,20 @@ set -euo pipefail
 
 REPO="/home/rene/DEV/tiBackup"
 BIN="$REPO/cmake-build-debug/tiBackup"
+WEB_BIN="$REPO/cmake-build-debug/tibackup-web"
+WEB_USER="rene"          # unprivileged; must be able to read $REPO/var/www
 CONF_DIR="/tmp/tib-e2e"
 PIDFILE="$CONF_DIR/daemon.pid"
 LOG="$CONF_DIR/daemon.log"
+WEB_PIDFILE="$CONF_DIR/web.pid"
+WEB_LOG="$CONF_DIR/web.log"
 
 export TIBACKUP_CONF="$CONF_DIR/main.conf"
 export TIBACKUP_WEB_PORT="8899"
 export TIBACKUP_WEB_DOCROOT="$REPO/var/www"
+# Outside CONF_DIR, which is root-only: the web process has to reach the socket.
+export TIBACKUP_WEB_SOCKET="/run/tibackup-e2e/web.sock"
+export TIBACKUP_WEB_USER="$WEB_USER"
 
 # If a locally-extracted proxmox-backup-client shim exists (PBS restore E2E),
 # put it on the daemon's PATH so it can exec `proxmox-backup-client` by bare name
@@ -69,12 +77,22 @@ start() {
     if running; then echo "already running (pid $(cat "$PIDFILE"))"; return 0; fi
     nohup "$BIN" >"$LOG" 2>&1 &
     echo $! >"$PIDFILE"
-    echo "started pid $(cat "$PIDFILE") on http://127.0.0.1:${TIBACKUP_WEB_PORT} (log: $LOG)"
+    # The web UI runs without root, exactly like in a real install.
+    nohup setpriv --reuid="$WEB_USER" --regid="$WEB_USER" --init-groups \
+        env -C / "$WEB_BIN" >"$WEB_LOG" 2>&1 &
+    echo $! >"$WEB_PIDFILE"
+    echo "started pid $(cat "$PIDFILE") (web pid $(cat "$WEB_PIDFILE")) on http://127.0.0.1:${TIBACKUP_WEB_PORT} (log: $LOG)"
 }
 
 stop() {
     if running; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; fi
-    rm -f "$PIDFILE"
+    # The web process exits by itself once the daemon is gone; this covers the case
+    # where it never got a connection. Only kill it if the pid is still ours.
+    if [ -f "$WEB_PIDFILE" ]; then
+        local wp; wp="$(cat "$WEB_PIDFILE")"
+        if [ "$(readlink "/proc/$wp/exe" 2>/dev/null)" = "$WEB_BIN" ]; then kill "$wp" 2>/dev/null || true; fi
+    fi
+    rm -f "$PIDFILE" "$WEB_PIDFILE"
     umount_test_leftovers
     echo "stopped"
 }
@@ -86,6 +104,7 @@ case "${1:-}" in
     status)  if running; then echo "running (pid $(cat "$PIDFILE"))"; else echo "not running"; fi ;;
     verify)  verify ;;
     logs)    echo "--- daemon.log (stdout/stderr) ---"; cat "$LOG" 2>/dev/null || true
+             echo "--- web.log (tibackup-web) ---";      cat "$WEB_LOG" 2>/dev/null || true
              echo "--- tibackup.log (internal) ---";    cat "$CONF_DIR/logs/tibackup.log" 2>/dev/null || true ;;
     detaillog) d="$CONF_DIR/logs/backup_detail"; f="$(ls -t "$d" 2>/dev/null | head -1)"
              echo "--- newest backup_detail: $f ---"; cat "$d/$f" 2>/dev/null || true ;;

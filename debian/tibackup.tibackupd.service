@@ -10,6 +10,10 @@ Type=simple
 # Root-only file mode for anything the daemon creates (config holds secrets).
 UMask=0077
 TimeoutStopSec=30
+# Holds web.sock, the interface for the unprivileged tibackup-web.service. The
+# directory is world-readable, the socket itself is root:tibackup-web 0660.
+RuntimeDirectory=tibackup
+RuntimeDirectoryMode=0755
 
 # --- Conservative sandboxing --------------------------------------------------
 # The daemon MUST stay root and needs: mount/umount, cryptsetup (LUKS), udev,

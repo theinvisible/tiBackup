@@ -7,7 +7,7 @@
 # single source of truth for cert generation, shared by debian/tibackup.postinst
 # and `tiBackup --regenerate-web-cert`.
 #
-# The daemon (webserver.cpp) auto-enables HTTPS when <config-dir>/pki/tibackup-web.pem
+# The web UI (webserver/ipcserver.cpp) auto-enables HTTPS when <config-dir>/pki/tibackup-web.pem
 # and .key exist and no explicit web/tls_cert / web/tls_key are configured.
 #
 # Usage: gen-web-cert [--force] [<config-dir>]

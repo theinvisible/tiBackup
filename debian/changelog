@@ -1,3 +1,28 @@
+tibackup (0.9.3) unstable; urgency=medium
+
+  * Security: the web UI no longer runs as root. Everything that talks to the
+    network (TLS, HTTP, WebSocket, static files) moved into a separate process,
+    /usr/lib/tibackup/tibackup-web, running as the new unprivileged system user
+    "tibackup-web" in the hardened tibackup-web.service. The root daemon opens no
+    network port any more; it offers the API on /run/tibackup/web.sock, which only
+    that user can connect to, and still does all authentication, session, CSRF and
+    input checks itself. URL, certificate, main.conf and logins are unchanged.
+    Upgrades need no manual steps.
+  * The web UI process logs to the journal (journalctl -u tibackup-web). After
+    changing web/* settings or the certificate, restarting tibackup-web is enough;
+    running backups and logged-in sessions survive that.
+  * Fix: the web UI did not start on Ubuntu 24.04 (Qt 6.4) when a certificate was
+    present, which is the default after installation. It is now served over HTTPS
+    there as well, live updates over WebSocket work, and a browser that disconnects
+    before its request is answered no longer crashes the serving process (which used
+    to be the root daemon, including running backups).
+  * The version shown in the UI and the log is now that of this package, taken from
+    this changelog, instead of that of tibackuplib.
+  * The live update stream of a browser now ends when its session does (logout or
+    timeout) instead of continuing until the page is closed.
+
+ -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 17:00:00 +0100
+
 tibackup (0.9.2) unstable; urgency=low
 
   * E-mail: configurable SMTP port and security mode (none / STARTTLS / SSL-TLS),

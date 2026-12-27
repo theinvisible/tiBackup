@@ -80,6 +80,14 @@ bool SessionStore::validate(const QString &token)
     return true;
 }
 
+bool SessionStore::peek(const QString &token)
+{
+    QMutexLocker lock(&m_mutex);
+    const auto it = m_sessions.constFind(token);
+    return it != m_sessions.cend()
+           && QDateTime::currentSecsSinceEpoch() - it->lastSeen <= m_ttl;
+}
+
 QString SessionStore::csrfFor(const QString &token)
 {
     QMutexLocker lock(&m_mutex);

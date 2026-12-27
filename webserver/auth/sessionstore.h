@@ -31,7 +31,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 // In-memory session store for the web admin panel. Tokens are random and live
 // only for the daemon's lifetime (restart == logged out), which is fine for a
 // single-admin panel. Each session carries its own CSRF token. Thread-safe so
-// the HTTP handlers and the WebSocket upgrade can both consult it.
+// the API handlers and the live event stream can both consult it.
 class SessionStore
 {
 public:
@@ -43,6 +43,10 @@ public:
 
     // True if the token exists and is not expired; refreshes its lastSeen.
     bool validate(const QString &token);
+
+    // Like validate(), but does not count as activity: used for the live event
+    // stream, which must end with the session instead of keeping it alive.
+    bool peek(const QString &token);
 
     // The CSRF token bound to a session, or empty if unknown/expired.
     QString csrfFor(const QString &token);

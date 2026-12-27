@@ -69,6 +69,9 @@ echo "########## 5. start the installed daemon ##########"
 export TIBACKUP_WEB_PORT=8899
 TIBACKUP_WEB_PORT=8899 TIBACKUP_WEB_DOCROOT=/var/lib/tibackup/www /usr/bin/tiBackup >/tmp/daemon.log 2>&1 &
 DPID=$!
+# The web UI is a process of its own. systemd starts it in a real install; here we do,
+# as the user the postinst created. It waits for the daemon's socket by itself.
+runuser -u tibackup-web -- /usr/lib/tibackup/tibackup-web >/tmp/web.log 2>&1 &
 for i in $(seq 1 30); do
   curl -sk -o /dev/null "https://127.0.0.1:8899/api/auth/status" 2>/dev/null && break
   kill -0 $DPID 2>/dev/null || { echo "daemon died:"; cat /tmp/daemon.log; exit 1; }
@@ -119,7 +122,7 @@ echo "--- ssh job detail log ---"
 sf=$(ls -t "$HPLOG"/*__e2e-sshjob.log 2>/dev/null | head -1); [ -n "$sf" ] && tail -12 "$sf" || echo "  (none)"
 echo "--- hotplug job detail log ---"
 hf=$(ls -t "$HPLOG"/*__e2e-hpjob.log 2>/dev/null | head -1); [ -n "$hf" ] && tail -12 "$hf" || echo "  (none)"
-if [ $RC -ne 0 ]; then echo "--- daemon.log tail ---"; tail -25 /tmp/daemon.log; fi
+if [ $RC -ne 0 ]; then echo "--- daemon.log tail ---"; tail -25 /tmp/daemon.log; echo "--- web.log tail ---"; tail -20 /tmp/web.log; fi
 
 kill $DPID 2>/dev/null || true
 echo "########## RESULT: $([ $RC -eq 0 ] && echo PASS || echo FAIL) ##########"

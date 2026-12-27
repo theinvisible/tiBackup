@@ -24,40 +24,35 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #ifndef APIROUTER_H
 #define APIROUTER_H
 
-#include <QString>
-
-class QHttpServer;
-class QHttpServerRequest;
+class ApiDispatcher;
+class ApiRequest;
 class backupManager;
 class SessionStore;
 
-// Registers all /api/* routes on the QHttpServer and maps them to the in-process
-// lib/config/backupManager calls. Read routes live here (Phase 2); write routes
-// and the manual-backup trigger are added in Phase 3. Every route except the
-// public auth endpoints is gated by a valid session cookie; unsafe methods also
-// require a matching CSRF header.
+// Registers all /api/* routes on the ApiDispatcher and maps them to the in-process
+// lib/config/backupManager calls. Runs in the root daemon; requests arrive from the
+// unprivileged tibackup-web process and are untrusted. Every route except the
+// public auth endpoints is gated by a valid session; unsafe methods also require
+// the session's CSRF token.
 class ApiRouter
 {
 public:
-    ApiRouter(QHttpServer *server, backupManager *manager, SessionStore *sessions);
+    ApiRouter(ApiDispatcher *dispatcher, backupManager *manager, SessionStore *sessions);
 
-    void setSecureCookies(bool secure) { m_secureCookies = secure; }
     void registerRoutes();
 
 private:
     // --- auth helpers --------------------------------------------------------
-    QString sessionToken(const QHttpServerRequest &req) const;   // from the cookie
-    bool    isAuthed(const QHttpServerRequest &req) const;       // valid session
-    bool    csrfOk(const QHttpServerRequest &req) const;         // matching CSRF header
+    bool isAuthed(const ApiRequest &req) const;   // valid session
+    bool csrfOk(const ApiRequest &req) const;     // matching CSRF token
 
     void registerAuthRoutes();
     void registerReadRoutes();
     void registerWriteRoutes();
 
-    QHttpServer   *m_server;
+    ApiDispatcher *m_dispatcher;
     backupManager *m_manager;
     SessionStore  *m_sessions;
-    bool           m_secureCookies = false;
 };
 
 #endif // APIROUTER_H

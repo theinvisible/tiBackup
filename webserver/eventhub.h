@@ -21,45 +21,38 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 
 */
 
-#ifndef WSHUB_H
-#define WSHUB_H
+#ifndef EVENTHUB_H
+#define EVENTHUB_H
 
 #include <QObject>
-#include <QList>
+#include <QByteArray>
 #include <QString>
 
-class QHttpServer;
-class QWebSocket;
 class QFileSystemWatcher;
 class backupManager;
-class SessionStore;
 
-// Pushes live updates to connected browsers over a WebSocket at /ws:
-//   {"type":"hello","version":...}
+// Source of the live updates shown in the browser, emitted as JSON payloads:
 //   {"type":"jobStatus","name":...,"status":"running|finished|failed|standby"}
 //   {"type":"logTail","line":"..."}
-// The upgrade is authorised by the session cookie: via the upgrade verifier on
-// Qt >= 6.8, and by re-checking the handshake cookie in acceptPending() on older
-// Qt (which has no verifier API). An unauthenticated client is rejected on both.
-class WsHub : public QObject
+// IpcServer forwards them to the web process for every subscription that is backed
+// by a valid session; that process pushes them on over the browser's WebSocket.
+//
+// Must not log anything while handling a log change: that would feed itself.
+class EventHub : public QObject
 {
     Q_OBJECT
 public:
-    WsHub(QHttpServer *server, backupManager *manager, SessionStore *sessions,
-          const QString &logPath, QObject *parent = nullptr);
+    EventHub(backupManager *manager, const QString &logPath, QObject *parent = nullptr);
+
+signals:
+    void event(const QByteArray &payload);
 
 private:
-    void acceptPending();
     void emitLogTail();
-    void broadcast(const QByteArray &payload);
 
-    QHttpServer        *m_server;
-    backupManager      *m_manager;
-    SessionStore       *m_sessions;
-    QList<QWebSocket *> m_clients;
     QFileSystemWatcher *m_watcher = nullptr;
     QString             m_logPath;
     qint64              m_logPos = 0;
 };
 
-#endif // WSHUB_H
+#endif // EVENTHUB_H

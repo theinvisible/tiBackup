@@ -69,6 +69,9 @@ echo "########## 6. start the installed daemon ##########"
 export TIBACKUP_WEB_PORT=8899
 TIBACKUP_WEB_PORT=8899 TIBACKUP_WEB_DOCROOT=/var/lib/tibackup/www /usr/bin/tiBackup >/tmp/daemon.log 2>&1 &
 DPID=$!
+# The web UI is a process of its own. systemd starts it in a real install; here we do,
+# as the user the postinst created. It waits for the daemon's socket by itself.
+runuser -u tibackup-web -- /usr/lib/tibackup/tibackup-web >/tmp/web.log 2>&1 &
 for i in $(seq 1 30); do
   curl -sk -o /dev/null "https://127.0.0.1:8899/api/auth/status" 2>/dev/null && break
   curl -s  -o /dev/null "http://127.0.0.1:8899/api/auth/status" 2>/dev/null && break
@@ -94,6 +97,7 @@ d=/var/log/tibackup/backup_detail; f=$(ls -t "$d" 2>/dev/null | head -1)
 [ -n "$f" ] && tail -25 "$d/$f" || echo "  (no detail log)"
 if [ $RC -ne 0 ]; then
   echo "--- daemon.log tail ---"; tail -15 /tmp/daemon.log
+  echo "--- web.log tail ---"; tail -15 /tmp/web.log
   echo "--- tibackup.log (runScriptAsUser diag) ---"
   grep -iE "runScriptAsUser|script" /var/log/tibackup/tibackup.log 2>/dev/null | tail -15 || echo "(no internal log)"
   echo "--- ls staged temp + /tmp perms ---"; ls -ld /tmp; ls -l /tmp/tibackup-* 2>/dev/null || echo "(temp already removed)"

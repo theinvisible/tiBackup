@@ -23,12 +23,6 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 
 #include "webserver/apirouter.h"
 
-#include <QHttpServer>
-#include <QHttpServerRequest>
-#include <QHttpServerResponse>
-#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
-#include <QHttpHeaders>   // added in Qt 6.7; older distros (e.g. Ubuntu 24.04 / Qt 6.4) lack it
-#endif
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -41,7 +35,6 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <QFileInfo>
 #include <QDateTime>
 #include <QTextStream>
-#include <QHostAddress>
 #include <QRegularExpression>
 
 #include "config.h"
@@ -54,14 +47,16 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "tibackupmailer.h"
 #include "obj/pbserver.h"
 #include "obj/sshserver.h"
+#include "webserver/apidispatcher.h"
+#include "webserver/apitypes.h"
 #include "webserver/jsonmap.h"
 #include "webserver/auth/passwordhash.h"
 #include "webserver/auth/sessionstore.h"
 
 namespace {
 
-using StatusCode = QHttpServerResponse::StatusCode;
-using Method     = QHttpServerRequest::Method;
+using StatusCode = ApiStatus;
+using Method     = ApiMethod;
 
 constexpr int    kMaxLogTailBytes    = 256 * 1024;              // daemon log + live-tail delta
 constexpr qint64 kMaxLogPreviewBytes = 2 * 1024 * 1024;        // initial run/rsync log view (2 MB)
@@ -85,19 +80,6 @@ LogView readLogForView(QFile &f, bool full)
     }
     v.text = QString::fromUtf8(f.readAll());
     return v;
-}
-
-// Stop content-type sniffing on API responses (defence-in-depth against a
-// browser treating a JSON body as something executable).
-void addSecurityHeaders(QHttpServerResponse &resp)
-{
-#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
-    QHttpHeaders h = resp.headers();
-    h.append("X-Content-Type-Options", "nosniff");
-    resp.setHeaders(std::move(h));
-#else
-    resp.addHeader("X-Content-Type-Options", "nosniff");
-#endif
 }
 
 // Names that are turned into "<dir>/<name>.conf" on disk (backup jobs). Reject
@@ -129,33 +111,33 @@ bool validUuid(const QString &s)
     return re.match(s).hasMatch();
 }
 
-QHttpServerResponse jsonResp(const QJsonObject &o, StatusCode status = StatusCode::Ok)
+ApiResponse jsonResp(const QJsonObject &o, StatusCode status = StatusCode::Ok)
 {
-    QHttpServerResponse resp(QByteArray("application/json"),
-                             QJsonDocument(o).toJson(QJsonDocument::Compact), status);
-    addSecurityHeaders(resp);
+    ApiResponse resp;
+    resp.body   = QJsonDocument(o).toJson(QJsonDocument::Compact);
+    resp.status = status;
     return resp;
 }
 
-QHttpServerResponse jsonResp(const QJsonArray &a, StatusCode status = StatusCode::Ok)
+ApiResponse jsonResp(const QJsonArray &a, StatusCode status = StatusCode::Ok)
 {
-    QHttpServerResponse resp(QByteArray("application/json"),
-                             QJsonDocument(a).toJson(QJsonDocument::Compact), status);
-    addSecurityHeaders(resp);
+    ApiResponse resp;
+    resp.body   = QJsonDocument(a).toJson(QJsonDocument::Compact);
+    resp.status = status;
     return resp;
 }
 
-QHttpServerResponse errResp(const QString &msg, StatusCode status)
+ApiResponse errResp(const QString &msg, StatusCode status)
 {
     QJsonObject o;
     o["error"] = msg;
     return jsonResp(o, status);
 }
 
-QHttpServerResponse unauthorized() { return errResp(QStringLiteral("authentication required"), StatusCode::Unauthorized); }
-QHttpServerResponse forbidden()    { return errResp(QStringLiteral("forbidden"), StatusCode::Forbidden); }
+ApiResponse unauthorized() { return errResp(QStringLiteral("authentication required"), StatusCode::Unauthorized); }
+ApiResponse forbidden()    { return errResp(QStringLiteral("forbidden"), StatusCode::Forbidden); }
 
-QHttpServerResponse okResp()
+ApiResponse okResp()
 {
     QJsonObject o;
     o["ok"] = true;
@@ -259,69 +241,30 @@ BrowseTarget resolveBrowseTarget(const QString &root, const QString &uuid, const
     return r;
 }
 
-QByteArray buildSessionCookie(const QString &token, bool secure, bool clear = false)
+// Reply that also hands the browser a new session. The web process turns this into
+// the Set-Cookie header (it knows whether the UI is served over TLS).
+ApiResponse jsonRespLogin(const QJsonObject &o, const QString &token)
 {
-    QByteArray c = "tibackup_sid=";
-    if(!clear)
-        c += token.toUtf8();
-    c += "; HttpOnly; SameSite=Strict; Path=/";
-    if(secure)
-        c += "; Secure";
-    if(clear)
-    {
-        c += "; Max-Age=0";
-    }
-    else
-    {
-        // Couple the cookie's lifetime to the server-side session TTL
-        // (web/session_ttl, default 3600 - same fallback as WebServer) so the
-        // browser cookie and the server session expire consistently instead of
-        // the cookie always dying at a hardcoded 3600.
-        tiConfMain cfg;
-        bool ok = false;
-        int ttl = cfg.getValue("web/session_ttl").toInt(&ok);
-        if(!ok || ttl <= 0)
-            ttl = 3600;
-        c += "; Max-Age=" + QByteArray::number(ttl);
-    }
-    return c;
-}
+    // Couple the cookie's lifetime to the server-side session TTL (web/session_ttl,
+    // default 3600 - same fallback as IpcServer) so the browser cookie and the
+    // server session expire consistently.
+    tiConfMain cfg;
+    bool ok = false;
+    int ttl = cfg.getValue("web/session_ttl").toInt(&ok);
+    if(!ok || ttl <= 0)
+        ttl = 3600;
 
-QHttpServerResponse jsonRespCookie(const QJsonObject &o, const QByteArray &setCookie,
-                                   StatusCode status = StatusCode::Ok)
-{
-    QHttpServerResponse resp(QByteArray("application/json"),
-                             QJsonDocument(o).toJson(QJsonDocument::Compact), status);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
-    QHttpHeaders h = resp.headers();
-    h.append(QHttpHeaders::WellKnownHeader::SetCookie, setCookie);
-    h.append("X-Content-Type-Options", "nosniff");
-    resp.setHeaders(std::move(h));
-#else
-    resp.addHeader("Set-Cookie", setCookie);
-    resp.addHeader("X-Content-Type-Options", "nosniff");
-#endif
+    ApiResponse resp = jsonResp(o);
+    resp.sessionAction = ApiResponse::SessionAction::Set;
+    resp.sessionToken  = token;
+    resp.sessionMaxAge = ttl;
     return resp;
 }
 
-QJsonObject parseBody(const QHttpServerRequest &req)
+QJsonObject parseBody(const ApiRequest &req)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(req.body());
     return doc.isObject() ? doc.object() : QJsonObject();
-}
-
-QString cookieValue(const QHttpServerRequest &req, const QByteArray &name)
-{
-    const QByteArray header = req.value("Cookie");
-    const QList<QByteArray> parts = header.split(';');
-    for(const QByteArray &p : parts)
-    {
-        const QByteArray t = p.trimmed();
-        const int eq = t.indexOf('=');
-        if(eq > 0 && t.left(eq) == name)
-            return QString::fromUtf8(t.mid(eq + 1));
-    }
-    return QString();
 }
 
 QString statusToString(backupManager::backupStatus s)
@@ -338,27 +281,22 @@ QString statusToString(backupManager::backupStatus s)
 
 } // namespace
 
-ApiRouter::ApiRouter(QHttpServer *server, backupManager *manager, SessionStore *sessions)
-    : m_server(server), m_manager(manager), m_sessions(sessions)
+ApiRouter::ApiRouter(ApiDispatcher *dispatcher, backupManager *manager, SessionStore *sessions)
+    : m_dispatcher(dispatcher), m_manager(manager), m_sessions(sessions)
 {
 }
 
-QString ApiRouter::sessionToken(const QHttpServerRequest &req) const
+bool ApiRouter::isAuthed(const ApiRequest &req) const
 {
-    return cookieValue(req, "tibackup_sid");
+    return m_sessions->validate(req.sessionToken);
 }
 
-bool ApiRouter::isAuthed(const QHttpServerRequest &req) const
+bool ApiRouter::csrfOk(const ApiRequest &req) const
 {
-    return m_sessions->validate(sessionToken(req));
-}
-
-bool ApiRouter::csrfOk(const QHttpServerRequest &req) const
-{
-    const QString want = m_sessions->csrfFor(sessionToken(req));
+    const QString want = m_sessions->csrfFor(req.sessionToken);
     if(want.isEmpty())
         return false;
-    return QString::fromUtf8(req.value("X-CSRF-Token")) == want;
+    return req.csrfToken == want;
 }
 
 void ApiRouter::registerRoutes()
@@ -371,10 +309,10 @@ void ApiRouter::registerRoutes()
 void ApiRouter::registerAuthRoutes()
 {
     // GET /api/health (public) -------------------------------------------------
-    m_server->route("/api/health", [this]() {
+    m_dispatcher->route("/api/health", [this]() {
         QJsonObject o;
         o["status"]     = QStringLiteral("ok");
-        o["version"]    = QString(tibackup_config::version);
+        o["version"]    = QStringLiteral(TIBACKUP_VERSION);
         o["initSystem"] = (TiBackupLib::getSystemInitModel() == tiBackupInitSystem::Systemd)
                               ? QStringLiteral("systemd") : QStringLiteral("other");
         int running = 0;
@@ -390,7 +328,7 @@ void ApiRouter::registerAuthRoutes()
     });
 
     // GET /api/auth/status (public) -------------------------------------------
-    m_server->route("/api/auth/status", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/auth/status", [this](const ApiRequest &req) {
         tiConfMain cfg;
         QJsonObject o;
         o["setupRequired"] = cfg.getValue("web/passhash").toString().isEmpty();
@@ -402,12 +340,12 @@ void ApiRouter::registerAuthRoutes()
         // Only disclosed to a request that already carries the valid (HttpOnly,
         // SameSite=Strict) session cookie, so CSRF protection is not weakened.
         if(authed)
-            o["csrf"] = m_sessions->csrfFor(sessionToken(req));
+            o["csrf"] = m_sessions->csrfFor(req.sessionToken);
         return jsonResp(o);
     });
 
     // POST /api/setup (public, one-shot) --------------------------------------
-    m_server->route("/api/setup", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/setup", Method::Post, [this](const ApiRequest &req) {
         tiConfMain cfg;
         if(!cfg.getValue("web/passhash").toString().isEmpty())
             return errResp(QStringLiteral("setup already completed"), StatusCode::Forbidden);
@@ -427,12 +365,12 @@ void ApiRouter::registerAuthRoutes()
         QJsonObject o;
         o["ok"]   = true;
         o["csrf"] = csrf;
-        return jsonRespCookie(o, buildSessionCookie(token, m_secureCookies));
+        return jsonRespLogin(o, token);
     });
 
     // POST /api/auth/login (public) -------------------------------------------
-    m_server->route("/api/auth/login", Method::Post, [this](const QHttpServerRequest &req) {
-        const QString clientId = req.remoteAddress().toString();
+    m_dispatcher->route("/api/auth/login", Method::Post, [this](const ApiRequest &req) {
+        const QString clientId = req.clientId;
         if(!m_sessions->loginAllowed(clientId))
             return errResp(QStringLiteral("too many failed attempts, try again later"),
                            StatusCode::TooManyRequests);
@@ -467,24 +405,26 @@ void ApiRouter::registerAuthRoutes()
         QJsonObject o;
         o["ok"]   = true;
         o["csrf"] = csrf;
-        return jsonRespCookie(o, buildSessionCookie(token, m_secureCookies));
+        return jsonRespLogin(o, token);
     });
 
     // POST /api/auth/logout (auth + csrf) -------------------------------------
-    m_server->route("/api/auth/logout", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/auth/logout", Method::Post, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
-        m_sessions->drop(sessionToken(req));
+        m_sessions->drop(req.sessionToken);
         QJsonObject o;
         o["ok"] = true;
-        return jsonRespCookie(o, buildSessionCookie(QString(), m_secureCookies, true));
+        ApiResponse resp = jsonResp(o);
+        resp.sessionAction = ApiResponse::SessionAction::Clear;
+        return resp;
     });
 }
 
 void ApiRouter::registerReadRoutes()
 {
     // GET /api/prefs ----------------------------------------------------------
-    m_server->route("/api/prefs", Method::Get, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/prefs", Method::Get, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         tiConfMain cfg;
         QJsonObject o;
@@ -513,7 +453,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/jobs (list + live status) --------------------------------------
-    m_server->route("/api/jobs", Method::Get, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs", Method::Get, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         tiConfBackupJobs jobs;
         QJsonArray arr;
@@ -530,8 +470,8 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/jobs/<name> (full job) -----------------------------------------
-    m_server->route("/api/jobs/<arg>", Method::Get,
-        [this](const QString &name, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs/<arg>", Method::Get,
+        [this](const QString &name, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         tiConfBackupJobs jobs;
         std::optional<tiBackupJob> job = jobs.getJobByName(name);
@@ -542,7 +482,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/devices --------------------------------------------------------
-    m_server->route("/api/devices", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/devices", [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         TiBackupLib lib;
         QList<DeviceDisk> disks = lib.getAttachedDisks();
@@ -556,8 +496,8 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/devices/partition/<uuid> ---------------------------------------
-    m_server->route("/api/devices/partition/<arg>", Method::Get,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/devices/partition/<arg>", Method::Get,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         DeviceDiskPartition part = TiBackupLib::getPartitionByUUID(uuid);
         if(part.uuid.isEmpty())
@@ -570,7 +510,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/pbs (list, secrets omitted) ------------------------------------
-    m_server->route("/api/pbs", Method::Get, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/pbs", Method::Get, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         QJsonArray arr;
         for(const PBServer &srv : tiConfPBServers::instance()->getItems())
@@ -579,8 +519,8 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/pbs/<uuid> -----------------------------------------------------
-    m_server->route("/api/pbs/<arg>", Method::Get,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/pbs/<arg>", Method::Get,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         std::optional<PBServer> srv = tiConfPBServers::instance()->getItemByUuid(uuid);
         if(!srv) return errResp(QStringLiteral("server not found"), StatusCode::NotFound);
@@ -588,7 +528,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/ssh (list, secrets omitted) ------------------------------------
-    m_server->route("/api/ssh", Method::Get, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/ssh", Method::Get, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         QJsonArray arr;
         for(const SSHServer &srv : tiConfSSHServers::instance()->getItems())
@@ -597,8 +537,8 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/ssh/<uuid> -----------------------------------------------------
-    m_server->route("/api/ssh/<arg>", Method::Get,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/ssh/<arg>", Method::Get,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         std::optional<SSHServer> srv = tiConfSSHServers::instance()->getItemByUuid(uuid);
         if(!srv) return errResp(QStringLiteral("server not found"), StatusCode::NotFound);
@@ -606,7 +546,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/logs/main?lines=N ----------------------------------------------
-    m_server->route("/api/logs/main", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/logs/main", [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         int lines = req.query().queryItemValue("lines").toInt();
         if(lines <= 0) lines = 200;
@@ -634,7 +574,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/logs/runs ------------------------------------------------------
-    m_server->route("/api/logs/runs", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/logs/runs", [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         tiConfMain cfg;
         QDir d(cfg.getLogsDetailDir());
@@ -658,8 +598,8 @@ void ApiRouter::registerReadRoutes()
     // size as "offset". With a valid offset: only the bytes appended since that
     // position (live tail). offset<0 or offset>size (truncation/rotation) falls back
     // to a full tail-capped read. Response: {text, offset}.
-    m_server->route("/api/logs/runs/<arg>", Method::Get,
-        [this](const QString &file, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/logs/runs/<arg>", Method::Get,
+        [this](const QString &file, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(file.contains('/') || file.contains(QStringLiteral("..")))
             return errResp(QStringLiteral("invalid file"), StatusCode::BadRequest);
@@ -698,7 +638,7 @@ void ApiRouter::registerReadRoutes()
     // Lists the per-job raw rsync --log-file logs (<paths/logs>/<job>/*.log, written
     // when a job has "Save logs" enabled), grouped client-side by job. Excludes the
     // backup_detail narrative logs (served by /api/logs/runs).
-    m_server->route("/api/logs/rsync", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/logs/rsync", [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         tiConfMain cfg;
         QDir root(cfg.getValue("paths/logs").toString());
@@ -728,8 +668,8 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/logs/rsync/<job>/<file> ----------------------------------------
-    m_server->route("/api/logs/rsync/<arg>/<arg>", Method::Get,
-        [this](const QString &job, const QString &file, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/logs/rsync/<arg>/<arg>", Method::Get,
+        [this](const QString &job, const QString &file, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!validIdentifier(job) || job == tibackup_config::backup_detail_folder)
             return errResp(QStringLiteral("invalid job"), StatusCode::BadRequest);
@@ -752,7 +692,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/browse?root=&path=&uuid=&files= --------------------------------
-    m_server->route("/api/browse", [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/browse", [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         const QUrlQuery q(req.query());
         const QString root = q.queryItemValue("root");
@@ -800,7 +740,7 @@ void ApiRouter::registerReadRoutes()
     });
 
     // GET /api/scripts?path= (read confined script) ---------------------------
-    m_server->route("/api/scripts", Method::Get, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/scripts", Method::Get, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         const QString path = req.query().queryItemValue("path", QUrl::FullyDecoded);
         const QString target = confineToScripts(path);
@@ -819,7 +759,7 @@ void ApiRouter::registerReadRoutes()
 void ApiRouter::registerWriteRoutes()
 {
     // PUT /api/prefs ----------------------------------------------------------
-    m_server->route("/api/prefs", Method::Put, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/prefs", Method::Put, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const QJsonObject b = parseBody(req);
@@ -870,8 +810,8 @@ void ApiRouter::registerWriteRoutes()
     // smtp block is optional: supplied fields let the admin test UNSAVED changes;
     // anything omitted falls back to the stored config. Write-only password: an
     // empty/omitted password uses the stored (base64) one.
-    m_server->route("/api/prefs/test-mail", Method::Post,
-        [this](const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/prefs/test-mail", Method::Post,
+        [this](const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         if(!csrfOk(req))   return QtConcurrent::run([]{ return forbidden(); });
 
@@ -899,7 +839,7 @@ void ApiRouter::registerWriteRoutes()
             return QtConcurrent::run([]{ return errResp(QStringLiteral("SMTP server not configured"), StatusCode::BadRequest); });
 
         // Poco's SMTP send blocks on the network; run it off the main event loop.
-        return QtConcurrent::run([p, recipient]() -> QHttpServerResponse {
+        return QtConcurrent::run([p, recipient]() -> ApiResponse {
             const tiBackupMailer::Result r = tiBackupMailer::send(
                 p, recipient,
                 QStringLiteral("tiBackup test mail"),
@@ -913,7 +853,7 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/jobs (create) -------------------------------------------------
-    m_server->route("/api/jobs", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs", Method::Post, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const tiBackupJob job = jsonmap::jobFromJson(parseBody(req));
@@ -937,8 +877,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // PUT /api/jobs/<name> (update, rename if name changed) -------------------
-    m_server->route("/api/jobs/<arg>", Method::Put,
-        [this](const QString &name, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs/<arg>", Method::Put,
+        [this](const QString &name, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validIdentifier(name))
@@ -972,8 +912,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // DELETE /api/jobs/<name> -------------------------------------------------
-    m_server->route("/api/jobs/<arg>", Method::Delete,
-        [this](const QString &name, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs/<arg>", Method::Delete,
+        [this](const QString &name, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validIdentifier(name))
@@ -985,8 +925,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/jobs/<name>/start --------------------------------------------
-    m_server->route("/api/jobs/<arg>/start", Method::Post,
-        [this](const QString &name, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/jobs/<arg>/start", Method::Post,
+        [this](const QString &name, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const bool started = m_manager->startBackup(name);
@@ -997,7 +937,7 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/pbs (create) --------------------------------------------------
-    m_server->route("/api/pbs", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/pbs", Method::Post, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         PBServer srv = jsonmap::pbServerFromJson(parseBody(req));
@@ -1015,8 +955,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // PUT /api/pbs/<uuid> (update; secrets preserved if omitted) -------------
-    m_server->route("/api/pbs/<arg>", Method::Put,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/pbs/<arg>", Method::Put,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validUuid(uuid))
@@ -1033,8 +973,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // DELETE /api/pbs/<uuid> --------------------------------------------------
-    m_server->route("/api/pbs/<arg>", Method::Delete,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/pbs/<arg>", Method::Delete,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validUuid(uuid))
@@ -1045,8 +985,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/pbs/test ------------------------------------------------------
-    m_server->route("/api/pbs/test", Method::Post,
-        [this](const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/pbs/test", Method::Post,
+        [this](const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         if(!csrfOk(req))   return QtConcurrent::run([]{ return forbidden(); });
         const QJsonObject b = parseBody(req);
@@ -1076,7 +1016,7 @@ void ApiRouter::registerWriteRoutes()
         // The PBS auth blocks on a nested event loop; run it off the main thread and
         // return a QFuture so the scheduler/other requests keep being served. Capture
         // only values (never req/this): the request may be gone before this runs.
-        return QtConcurrent::run([host, port, user, pass, expectedFp]() -> QHttpServerResponse {
+        return QtConcurrent::run([host, port, user, pass, expectedFp]() -> ApiResponse {
             pbsClient *c = pbsClient::instanceUnique();
             // Capture mode fetches the cert even when nothing is pinned yet, so the UI
             // can show the fingerprint for the admin to pin (trust on first use). If a
@@ -1098,13 +1038,13 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // GET /api/pbs/<uuid>/datastores -----------------------------------------
-    m_server->route("/api/pbs/<arg>/datastores", Method::Get,
-        [this](const QString &uuid, const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/pbs/<arg>/datastores", Method::Get,
+        [this](const QString &uuid, const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         std::optional<PBServer> s = tiConfPBServers::instance()->getItemByUuid(uuid);
         if(!s) return QtConcurrent::run([]{ return errResp(QStringLiteral("server not found"), StatusCode::NotFound); });
         const PBServer pb = *s;   // copy for the worker; never dereference the singleton off-thread
-        return QtConcurrent::run([pb]() -> QHttpServerResponse {
+        return QtConcurrent::run([pb]() -> ApiResponse {
             pbsClient *c = pbsClient::instanceUnique();
             c->setExpectedFingerprint(pb.fingerprint);
             if(!HttpStatus::isSuccessful(c->auth(pb.host, pb.port, pb.username, pb.password)))
@@ -1121,13 +1061,13 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // GET /api/pbs/<uuid>/datastores/<ds>/groups -----------------------------
-    m_server->route("/api/pbs/<arg>/datastores/<arg>/groups", Method::Get,
-        [this](const QString &uuid, const QString &datastore, const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/pbs/<arg>/datastores/<arg>/groups", Method::Get,
+        [this](const QString &uuid, const QString &datastore, const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         std::optional<PBServer> s = tiConfPBServers::instance()->getItemByUuid(uuid);
         if(!s) return QtConcurrent::run([]{ return errResp(QStringLiteral("server not found"), StatusCode::NotFound); });
         const PBServer pb = *s;
-        return QtConcurrent::run([pb, datastore]() -> QHttpServerResponse {
+        return QtConcurrent::run([pb, datastore]() -> ApiResponse {
             pbsClient *c = pbsClient::instanceUnique();
             c->setExpectedFingerprint(pb.fingerprint);
             if(!HttpStatus::isSuccessful(c->auth(pb.host, pb.port, pb.username, pb.password)))
@@ -1144,7 +1084,7 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/ssh (create) --------------------------------------------------
-    m_server->route("/api/ssh", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/ssh", Method::Post, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         SSHServer srv = jsonmap::sshServerFromJson(parseBody(req));
@@ -1162,8 +1102,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // PUT /api/ssh/<uuid> (update; hostkey/keypass preserved if omitted) ------
-    m_server->route("/api/ssh/<arg>", Method::Put,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/ssh/<arg>", Method::Put,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validUuid(uuid))
@@ -1180,8 +1120,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // DELETE /api/ssh/<uuid> --------------------------------------------------
-    m_server->route("/api/ssh/<arg>", Method::Delete,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/ssh/<arg>", Method::Delete,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         if(!validUuid(uuid))
@@ -1195,8 +1135,8 @@ void ApiRouter::registerWriteRoutes()
     // Tests public-key auth and captures the host key. For an existing server
     // (uuid set) the freshly captured key is pinned immediately; for a new one
     // the key + fingerprint are returned so the client can save them.
-    m_server->route("/api/ssh/test", Method::Post,
-        [this](const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/ssh/test", Method::Post,
+        [this](const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         if(!csrfOk(req))   return QtConcurrent::run([]{ return forbidden(); });
         const QJsonObject b = parseBody(req);
@@ -1214,7 +1154,7 @@ void ApiRouter::registerWriteRoutes()
         }
         // sshClient::test() blocks on ssh-keyscan/ssh (up to ~20s each) via
         // QProcess::waitForFinished, which would freeze the main loop; run it off-thread.
-        return QtConcurrent::run([srv, uuid]() mutable -> QHttpServerResponse {
+        return QtConcurrent::run([srv, uuid]() mutable -> ApiResponse {
             const sshClient::TestResult tr = sshClient::test(srv);
             QJsonObject o;
             o["ok"]          = tr.ok;
@@ -1235,8 +1175,8 @@ void ApiRouter::registerWriteRoutes()
     // GET /api/ssh/<uuid>/browse?path= (remote directory listing over SSH) -----
     // Returns the same {base, path, parent, entries} shape as /api/browse so the
     // frontend path picker can render it unchanged.
-    m_server->route("/api/ssh/<arg>/browse", Method::Get,
-        [this](const QString &uuid, const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/ssh/<arg>/browse", Method::Get,
+        [this](const QString &uuid, const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         std::optional<SSHServer> srvOpt = tiConfSSHServers::instance()->getItemByUuid(uuid);
         if(!srvOpt) return QtConcurrent::run([]{ return errResp(QStringLiteral("server not found"), StatusCode::NotFound); });
@@ -1246,7 +1186,7 @@ void ApiRouter::registerWriteRoutes()
         const QString target = path.isEmpty() ? QStringLiteral("/") : path;
 
         // listDir() blocks on a remote ssh ls (up to ~20s); run it off the main thread.
-        return QtConcurrent::run([srv, target]() -> QHttpServerResponse {
+        return QtConcurrent::run([srv, target]() -> ApiResponse {
             const sshClient::ListResult lr = sshClient::listDir(srv, target);
             if(!lr.ok)
                 return errResp(lr.message.isEmpty() ? QStringLiteral("remote listing failed") : lr.message,
@@ -1285,7 +1225,7 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/mkdir {root, uuid, path, name} (create a folder, local) --------
-    m_server->route("/api/mkdir", Method::Post, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/mkdir", Method::Post, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const QJsonObject b = parseBody(req);
@@ -1317,8 +1257,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/ssh/<uuid>/mkdir {path, name} (create a folder, remote) --------
-    m_server->route("/api/ssh/<arg>/mkdir", Method::Post,
-        [this](const QString &uuid, const QHttpServerRequest &req) -> QFuture<QHttpServerResponse> {
+    m_dispatcher->route("/api/ssh/<arg>/mkdir", Method::Post,
+        [this](const QString &uuid, const ApiRequest &req) -> QFuture<ApiResponse> {
         if(!isAuthed(req)) return QtConcurrent::run([]{ return unauthorized(); });
         if(!csrfOk(req))   return QtConcurrent::run([]{ return forbidden(); });
         std::optional<SSHServer> srvOpt = tiConfSSHServers::instance()->getItemByUuid(uuid);
@@ -1338,7 +1278,7 @@ void ApiRouter::registerWriteRoutes()
         const QString full = (parent == QLatin1String("/")) ? ("/" + name) : (parent + "/" + name);
 
         // mkdir() blocks on a remote ssh call (up to ~20s); run it off the main thread.
-        return QtConcurrent::run([srv, full]() -> QHttpServerResponse {
+        return QtConcurrent::run([srv, full]() -> ApiResponse {
             const sshClient::MkdirResult mr = sshClient::mkdir(srv, full);
             if(!mr.ok)
                 return errResp(mr.message.isEmpty() ? QStringLiteral("remote mkdir failed") : mr.message,
@@ -1351,7 +1291,7 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // PUT /api/scripts {path, content} ---------------------------------------
-    m_server->route("/api/scripts", Method::Put, [this](const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/scripts", Method::Put, [this](const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         const QJsonObject b = parseBody(req);
@@ -1362,8 +1302,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/devices/partition/<uuid>/mount -------------------------------
-    m_server->route("/api/devices/partition/<arg>/mount", Method::Post,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/devices/partition/<arg>/mount", Method::Post,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         DeviceDiskPartition part = TiBackupLib::getPartitionByUUID(uuid);
@@ -1384,8 +1324,8 @@ void ApiRouter::registerWriteRoutes()
     });
 
     // POST /api/devices/partition/<uuid>/umount ------------------------------
-    m_server->route("/api/devices/partition/<arg>/umount", Method::Post,
-        [this](const QString &uuid, const QHttpServerRequest &req) {
+    m_dispatcher->route("/api/devices/partition/<arg>/umount", Method::Post,
+        [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
         DeviceDiskPartition part = TiBackupLib::getPartitionByUUID(uuid);

@@ -1,15 +1,21 @@
 cmake_minimum_required(VERSION 3.16)
 
-# No version here on purpose: the version is maintained centrally in
-# tiBackupLib (project(... VERSION ...) in ../tiBackupLib/CMakeLists.txt) and
-# reaches the server at runtime via the shared, generated config.h
-# (tibackup_config::version).
-project(tiBackup LANGUAGES CXX)
+# Single source of truth for the version is the top entry of debian/changelog, which
+# Debian requires anyway. It is what the UI and the log show (TIBACKUP_VERSION) and is
+# independent of the version of tiBackupLib.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/debian/changelog" _version REGEX "^[a-z0-9.+-]+ \\([0-9]")
+if(NOT _version MATCHES "^[a-z0-9.+-]+ \\(([0-9]+(\\.[0-9]+)*)")
+    message(FATAL_ERROR "No version found in debian/changelog")
+endif()
+project(tiBackup VERSION ${CMAKE_MATCH_1} LANGUAGES CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS debian/changelog)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Headless server runtime: Core + Network + embedded web UI (HttpServer + WebSockets), no GUI.
+# Two programs: the root daemon (tiBackup) and the unprivileged process that serves
+# its web UI on the network (tibackup-web). HttpServer + WebSockets are only linked
+# into the latter; both talk over a local socket (ipc/).
 # Concurrent lets the blocking PBS/SSH API handlers run off the main event loop
 # (QtConcurrent::run -> QFuture<QHttpServerResponse>); it ships inside qt6-base-dev.
 find_package(Qt6 REQUIRED COMPONENTS Core Network HttpServer WebSockets Concurrent)
@@ -25,13 +31,18 @@ qt_add_executable(tiBackup
     diskwatcher.cpp
     diskwatcher.h
 
-    # --- embedded web UI (QHttpServer + QWebSockets) ---
-    webserver/webserver.cpp
-    webserver/webserver.h
+    # --- web UI backend: API, auth and live events, served over a local socket ---
+    ipc/frame.cpp
+    ipc/frame.h
+    webserver/ipcserver.cpp
+    webserver/ipcserver.h
+    webserver/apitypes.h
+    webserver/apidispatcher.cpp
+    webserver/apidispatcher.h
     webserver/apirouter.cpp
     webserver/apirouter.h
-    webserver/wshub.cpp
-    webserver/wshub.h
+    webserver/eventhub.cpp
+    webserver/eventhub.h
     webserver/jsonmap.cpp
     webserver/jsonmap.h
     webserver/auth/passwordhash.cpp
@@ -63,17 +74,43 @@ target_compile_options(tiBackup PRIVATE
     $<$<CONFIG:Release>:-pipe;-O2>
 )
 
+target_compile_definitions(tiBackup PRIVATE TIBACKUP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(tiBackup PRIVATE
     Qt6::Core
     Qt6::Network
-    Qt6::HttpServer
-    Qt6::WebSockets
     Qt6::Concurrent
     tiBackupLib::tiBackupLib
 )
 
 install(TARGETS tiBackup
     RUNTIME DESTINATION /usr/bin
+)
+
+# ---- Unprivileged web front end ----------------------------------------------
+# Deliberately not linked against tiBackupLib: it must work without any access to
+# the configuration or the backup engine.
+qt_add_executable(tibackup-web
+    ipc/frame.cpp
+    ipc/frame.h
+    webui/main.cpp
+    webui/backendclient.cpp
+    webui/backendclient.h
+    webui/webfrontend.cpp
+    webui/webfrontend.h
+)
+target_include_directories(tibackup-web PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(tibackup-web PRIVATE
+    $<$<CONFIG:Debug>:-pipe>
+    $<$<CONFIG:Release>:-pipe;-O2>
+)
+target_link_libraries(tibackup-web PRIVATE
+    Qt6::Core
+    Qt6::Network
+    Qt6::HttpServer
+    Qt6::WebSockets
+)
+install(TARGETS tibackup-web
+    RUNTIME DESTINATION /usr/lib/tibackup
 )
 
 # ---- Unit tests (opt-in: -DBUILD_TESTING=ON) --------------------------------
@@ -100,4 +137,38 @@ if(BUILD_TESTING)
         tiBackupLib::tiBackupLib
     )
     add_test(NAME tst_prio1 COMMAND tst_prio1)
+
+    # Boundary between the web process and the root daemon: framing, routing,
+    # session handling and the socket server's checks.
+    qt_add_executable(tst_webipc
+        tests/tst_webipc.cpp
+        logging.cpp
+        logging.h
+        ipc/frame.cpp
+        ipc/frame.h
+        webserver/ipcserver.cpp
+        webserver/ipcserver.h
+        webserver/apidispatcher.cpp
+        webserver/apidispatcher.h
+        webserver/apirouter.cpp
+        webserver/apirouter.h
+        webserver/eventhub.cpp
+        webserver/eventhub.h
+        webserver/jsonmap.cpp
+        webserver/jsonmap.h
+        webserver/auth/passwordhash.cpp
+        webserver/auth/passwordhash.h
+        webserver/auth/sessionstore.cpp
+        webserver/auth/sessionstore.h
+    )
+    target_include_directories(tst_webipc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(tst_webipc PRIVATE TIBACKUP_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(tst_webipc PRIVATE
+        Qt6::Core
+        Qt6::Network
+        Qt6::Concurrent
+        Qt6::Test
+        tiBackupLib::tiBackupLib
+    )
+    add_test(NAME tst_webipc COMMAND tst_webipc)
 endif()

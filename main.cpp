@@ -32,7 +32,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <diskmain.h>
 #include "config.h"
 #include "logging.h"
-#include "webserver/webserver.h"
+#include "webserver/ipcserver.h"
 #include "webserver/auth/passwordhash.h"
 
 // Headless provisioning of the web admin password: `tiBackup --set-web-password`
@@ -66,7 +66,8 @@ static int setWebPassword()
 // Regenerate the self-signed web-UI certificate: `tiBackup --regenerate-web-cert`
 // (run as root). Delegates to the shared generator (also used by the package
 // postinst) with --force and exits without starting the daemon. Useful after a
-// hostname change or to renew the cert; restart tibackupd afterwards to load it.
+// hostname change or to renew the cert; restart tibackup-web afterwards to load it
+// (that does not touch the daemon or a running backup).
 static int regenerateWebCert()
 {
     QTextStream err(stderr);
@@ -88,7 +89,7 @@ static int regenerateWebCert()
         return 1;
     }
 
-    err << "Restart the daemon to apply the new certificate: systemctl restart tibackupd\n";
+    err << "Restart the web UI to apply the new certificate: systemctl restart tibackup-web\n";
     return 0;
 }
 
@@ -136,9 +137,11 @@ int main(int argc, char *argv[])
     }
 
     // DiskMain owns the backupManager that the scheduler/hotplug paths use; the
-    // web UI drives manual backups and live status from that SAME instance.
+    // web UI drives manual backups and live status from that SAME instance. The
+    // network side of the UI is a separate, unprivileged process (tibackup-web)
+    // that talks to the IpcServer over a local socket.
     DiskMain observer;
-    WebServer web(observer.getManager(), &a);
+    IpcServer web(observer.getManager());
 
     return a.exec();
 }

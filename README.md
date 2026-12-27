@@ -16,8 +16,9 @@ e-mail notifications and Proxmox Backup Server integration.
 
 > **This repository** contains `tiBackup`, the background **daemon** (`tibackupd`).
 > It runs as **root**, listens for udev/hotplug and scheduled events, performs the
-> actual privileged work (mount, rsync, LUKS), and **serves a built-in web UI**
-> (HTTP + WebSocket) to manage everything from the browser. See
+> actual privileged work (mount, rsync, LUKS). It also ships **`tibackup-web`**, a
+> separate **unprivileged** process that serves the built-in web UI (HTTPS +
+> WebSocket) to manage everything from the browser. See
 > [Architecture](#architecture).
 
 ## Architecture
@@ -27,16 +28,27 @@ tiBackup consists of two parts:
 | Component | Role |
 |-----------|------|
 | **[tiBackupLib](https://github.com/theinvisible/tiBackupLib)** | Shared core library (config, device/partition handling, backup engine). |
-| **[tiBackup](https://github.com/theinvisible/tiBackup)** | Background daemon (`tibackupd`), runs as **root**, performs the actual backups and **serves the built-in web UI**. |
+| **[tiBackup](https://github.com/theinvisible/tiBackup)** — `tibackupd` | Background daemon, runs as **root**, performs the actual backups and implements the API. Opens **no network port**. |
+| **[tiBackup](https://github.com/theinvisible/tiBackup)** — `tibackup-web` | Serves the web UI on the network, runs as the unprivileged user **`tibackup-web`**. |
 
-The daemon owns all privileged operations and **serves a modern web interface
-itself** (Qt `QHttpServer` + `QWebSockets`), calling the library directly
-in-process — there is no separate GUI process and no IPC layer. Access is
-protected by a login session; live job status streams to the browser over a
-WebSocket.
+```
+browser ──HTTPS/WSS──> tibackup-web (user tibackup-web)
+                         TLS, HTTP, static files, WebSocket
+                            │  /run/tibackup/web.sock (root:tibackup-web, 0660)
+                            ▼
+                       tibackupd (root)
+                         login, sessions, CSRF, validation, backups
+```
+
+`tibackup-web` (Qt `QHttpServer` + `QWebSockets`) relays API calls to the daemon over a
+local socket that only its own user may use. It cannot read `/etc/tibackup`; the daemon
+hands it the listen address and TLS certificate when it connects. Passwords, sessions
+and permissions are checked **by the daemon**, so a flaw in the network-facing part does
+not by itself give access to backups or to root. What it cannot protect against: whoever
+controls `tibackup-web` while an administrator is logged in can use that session.
 
 > The former Qt Widgets desktop client (`tiBackupUi`) has been **replaced** by
-> this built-in web UI, which removes the unprivileged-client/IPC split entirely.
+> this built-in web UI.
 
 ## Features
 
@@ -47,6 +59,8 @@ WebSocket.
 - **Proxmox Backup Server (PBS)** integration — compatible with **PBS 3.x and 4.x**
 - **E-mail notifications** when a job finishes (SMTP)
 - **Pre/post-backup scripts** with dynamic tiBackup variables
+- **Privilege-separated web UI** — everything that talks to the network runs as its own
+  unprivileged user; the root daemon opens no network port
 - **Built-in web UI** — a modern, browser-based admin interface to manage jobs,
   devices, PBS servers and settings, with **live job status over WebSocket** and a
   native-style file browser; no desktop client required
@@ -69,10 +83,10 @@ sudo apt install tibackup
 The packages are also attached to each
 [GitHub release](https://github.com/theinvisible/tiBackup/releases).
 
-This installs the `tibackupd` systemd service and **enables and starts it
-automatically**. A **self-signed TLS certificate is generated on install**, so the web
-UI comes up over **HTTPS on all interfaces** (port 8877). Set an admin password and
-open it in your browser:
+This installs the `tibackupd` and `tibackup-web` systemd services and **enables and
+starts them automatically**. A **self-signed TLS certificate is generated on install**,
+so the web UI comes up over **HTTPS on all interfaces** (port 8877). Set an admin
+password and open it in your browser:
 
 ```bash
 sudo tiBackup --set-web-password          # or use the first-run setup screen
@@ -82,11 +96,15 @@ xdg-open https://localhost:8877           # or https://<server-ip>:8877 from the
 Your browser will warn about the self-signed certificate on first visit — that is
 expected; accept it, or drop in your own certificate (see below).
 
-Check the daemon any time with `systemctl status tibackupd`.
+Check the services any time with `systemctl status tibackupd tibackup-web`.
 
 ## Configuration & running
 
-- The daemon runs as **root** via the `tibackupd` systemd service.
+- The daemon runs as **root** via the `tibackupd` systemd service, the web UI as user
+  `tibackup-web` via `tibackup-web`. Restarting `tibackupd` restarts both; restarting only
+  `tibackup-web` leaves running backups alone. If the UI is unreachable, look at
+  `journalctl -u tibackup-web`. To run without a web UI:
+  `systemctl disable --now tibackup-web`.
 - Configuration lives under **`/etc/tibackup/`** (plain INI files); it is created
   on first start. You normally configure everything through the **web UI**, but the
   files can also be edited by hand on headless servers.
@@ -94,12 +112,15 @@ Check the daemon any time with `systemctl status tibackupd`.
   `sudo tiBackup --set-web-password`; the first browser visit also offers a setup
   screen while no password is set.
 - **HTTPS by default.** On install the package generates a self-signed certificate at
-  **`/etc/tibackup/pki/tibackup-web.{pem,key}`** and the daemon serves the UI over TLS
+  **`/etc/tibackup/pki/tibackup-web.{pem,key}`** and the UI is served over TLS
   on **all interfaces, port 8877** (`web/bind = 0.0.0.0`). Regenerate it (e.g. after a
-  hostname change) with `sudo tiBackup --regenerate-web-cert`, then restart the service.
+  hostname change) with `sudo tiBackup --regenerate-web-cert`, then
+  `sudo systemctl restart tibackup-web`.
 - **Use your own certificate** by setting `web/tls_cert` and `web/tls_key` (PEM paths)
   in the **`[web]`** section of `/etc/tibackup/main.conf`; these take precedence over the
-  generated pair. `web/bind` and `web/port` control the listen address and port.
+  generated pair and may stay readable by root only. `web/bind` and `web/port` control the
+  listen address and port. A custom `web/docroot` must be readable for user `tibackup-web`
+  and cannot be below `/home`; otherwise the packaged files are used. Restart `tibackup-web` after changing any of these.
 - Upgrades of existing installs keep their previous `web/bind` (only fresh installs
   default to `0.0.0.0`). Serving the UI over the network **without TLS is not
   recommended**, since credentials and LUKS material would travel in clear text.
@@ -126,6 +147,13 @@ The web UI is served by Qt's first-party **`QHttpServer`** + **`QWebSockets`**; 
 static frontend assets ship under `var/www/` and are installed to
 `/var/lib/tibackup/www`. There is no build step or Node toolchain for the
 frontend — it is plain HTML/CSS/JS (Alpine.js + Open Props, vendored).
+
+## Releasing
+
+The version is maintained in **one place**: the top entry of `debian/changelog`
+(e.g. `dch -v 0.9.4`). CMake, the UI, and the dependency on `tibackuplib` (the
+version built against) follow from it. `tiBackupLib` does the same in its own repository;
+release tags (`v*`) must exist in both.
 
 ## License
 

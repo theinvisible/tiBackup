@@ -8,6 +8,8 @@ override_dh_auto_install:
 	mkdir -p debian/tibackup/etc/tibackup
 	mkdir -p debian/tibackup/var/lib/tibackup/www
 	cp -a obj-x86_64-linux-gnu/tiBackup debian/tibackup/usr/bin/.
+	# Unprivileged web front end; not meant to be started by hand, so not in PATH.
+	install -D -m 0755 obj-x86_64-linux-gnu/tibackup-web debian/tibackup/usr/lib/tibackup/tibackup-web
 	cp -a var/www/* debian/tibackup/var/lib/tibackup/www/.
 	# Self-signed web-cert generator, shared by the postinst and
 	# `tiBackup --regenerate-web-cert`.
@@ -21,11 +23,17 @@ override_dh_auto_install:
 	install -D -m 0644 etc/logrotate.d/tibackup debian/tibackup/etc/logrotate.d/tibackup
 	install -D -m 0644 etc/tmpfiles.d/tibackup.conf debian/tibackup/usr/lib/tmpfiles.d/tibackup.conf
 
-# The tibackupd systemd unit ships as debian/tibackup.tibackupd.service. Because
-# the unit name (tibackupd) differs from the package name (tibackup), dh_installsystemd
-# needs --name to pick it up, install it to /usr/lib/systemd/system and enable/start it.
+# The units ship as debian/tibackup.<unit>.service. Because the unit names differ from
+# the package name (tibackup), dh_installsystemd needs --name to pick each of them up,
+# install it to /usr/lib/systemd/system and enable/start it.
 override_dh_installsystemd:
 	dh_installsystemd --name=tibackupd
+	dh_installsystemd --name=tibackup-web
+
+# Require at least the tibackuplib this was built against.
+override_dh_gencontrol:
+	ver=$$(dpkg-query -W -f='$${Version}' tibackuplib) && test -n "$$ver" && \
+	dh_gencontrol -- -Vtibackuplib:Version="$$ver"
 
 override_dh_builddeb:
 	dh_builddeb -- -Zxz

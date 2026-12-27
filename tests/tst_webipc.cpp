@@ -1,0 +1,373 @@
+/*
+ *
+tiBackup - A intelligent desktop/standalone backup system daemon
+
+Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
+
+    This file is part of tiBackup.
+
+    tiBackup is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    tiBackup is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with tiBackup.  If not, see <http://www.gnu.org/licenses/>.
+
+*/
+
+// Tests for the boundary between the unprivileged web process and the root daemon.
+// The daemon must hold up against anything its peer sends, so most of this is about
+// malformed or unauthorised input.
+
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLocalSocket>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtConcurrent>
+#include <QtEndian>
+
+#include <memory>
+#include <stdexcept>
+
+#include "ipc/frame.h"
+#include "webserver/apidispatcher.h"
+#include "webserver/auth/sessionstore.h"
+#include "webserver/ipcserver.h"
+
+using ipc::Frame;
+using ipc::FrameReader;
+
+namespace {
+
+QByteArray prefix(quint32 h, quint32 b)
+{
+    QByteArray p(8, '\0');
+    qToBigEndian<quint32>(h, p.data());
+    qToBigEndian<quint32>(b, p.data() + 4);
+    return p;
+}
+
+} // namespace
+
+class FrameTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    void roundTripByteWise()
+    {
+        const QByteArray body("\x00\xff raw \n bytes", 14);
+        const QByteArray wire = ipc::encode({{"type", "a"}}, body) + ipc::encode({{"type", "b"}});
+
+        FrameReader r(1024, 1024);
+        QStringList types;
+        Frame f;
+        for(const char c : wire)
+        {
+            r.append(QByteArray(1, c));
+            while(r.next(f) == FrameReader::Result::Ready)
+            {
+                types << f.header["type"].toString();
+                QCOMPARE(f.body, types.size() == 1 ? body : QByteArray());
+            }
+        }
+        QCOMPARE(types, QStringList({"a", "b"}));
+    }
+
+    // Must be refused on the announced size alone, before any payload is buffered.
+    void oversized()
+    {
+        Frame f;
+        FrameReader header(16, 16);
+        header.append(prefix(17, 0));
+        QCOMPARE(header.next(f), FrameReader::Result::Error);
+
+        FrameReader body(16, 16);
+        body.append(prefix(2, 0xFFFFFFFFu));
+        QCOMPARE(body.next(f), FrameReader::Result::Error);
+    }
+
+    void garbageIsFinal()
+    {
+        Frame f;
+        FrameReader r(1024, 1024);
+        r.append(prefix(3, 0) + "[1]");   // valid JSON, but not an object
+        QCOMPARE(r.next(f), FrameReader::Result::Error);
+        r.append(ipc::encode({{"type", "a"}}));
+        QCOMPARE(r.next(f), FrameReader::Result::Error);
+    }
+};
+
+class DispatcherTest : public QObject
+{
+    Q_OBJECT
+private:
+    static ApiResponse text(const QString &s)
+    {
+        ApiResponse r;
+        r.body = s.toUtf8();
+        return r;
+    }
+    static ApiResponse call(ApiDispatcher &d, const QString &path, ApiMethod m = ApiMethod::Get)
+    {
+        ApiRequest req;
+        req.method = m;
+        req.path   = path;
+        auto result = std::make_shared<std::optional<ApiResponse>>();
+        d.dispatch(req, [result](const ApiResponse &r) { *result = r; });
+        if(!QTest::qWaitFor([&]() { return result->has_value(); }, 5000))
+            return text("TIMEOUT");
+        return **result;
+    }
+private slots:
+    void routing()
+    {
+        ApiDispatcher d;
+        d.route("/api/health", []() { return text("health"); });
+        d.route("/api/jobs/<arg>", ApiMethod::Get,
+                [](const QString &a, const ApiRequest &) { return text("get " + a); });
+        d.route("/api/jobs/<arg>", ApiMethod::Delete,
+                [](const QString &a, const ApiRequest &) { return text("del " + a); });
+        d.route("/api/x/<arg>/y/<arg>", ApiMethod::Get,
+                [](const QString &a, const QString &b, const ApiRequest &) { return text(a + "+" + b); });
+
+        QCOMPARE(call(d, "/api/health").body, "health");
+        QCOMPARE(call(d, "/api/jobs/my%20job").body, "get my job");
+        QCOMPARE(call(d, "/api/jobs/a", ApiMethod::Delete).body, "del a");
+        QCOMPARE(call(d, "/api/x/1/y/2").body, "1+2");
+
+        QCOMPARE(call(d, "/api/health", ApiMethod::Post).status, ApiStatus::MethodNotAllowed);
+        QCOMPARE(call(d, "/api/nope").status, ApiStatus::NotFound);
+        QCOMPARE(call(d, "/api/jobs/").status, ApiStatus::NotFound);        // empty argument
+        QCOMPARE(call(d, "/api/jobs/a/b").status, ApiStatus::NotFound);
+        QCOMPARE(call(d, "").status, ApiStatus::NotFound);
+    }
+
+    void encodedSeparatorsNeverMatch()
+    {
+        ApiDispatcher d;
+        d.route("/api/jobs/<arg>", ApiMethod::Get,
+                [](const QString &a, const ApiRequest &) { return text(a); });
+        QCOMPARE(call(d, "/api/jobs/..%2F..%2Fetc").status, ApiStatus::NotFound);
+        QCOMPARE(call(d, "/api/jobs/a%00b").status, ApiStatus::NotFound);
+        QCOMPARE(call(d, "/api%2Fjobs/a").status, ApiStatus::NotFound);
+    }
+
+    void asyncHandlers()
+    {
+        ApiDispatcher d;
+        d.route("/ok", ApiMethod::Get, [](const ApiRequest &) -> QFuture<ApiResponse> {
+            return QtConcurrent::run([]() { return text("async"); });
+        });
+        d.route("/throws", ApiMethod::Get, [](const ApiRequest &) -> QFuture<ApiResponse> {
+            return QtConcurrent::run([]() -> ApiResponse { throw std::runtime_error("x"); });
+        });
+        QCOMPARE(call(d, "/ok").body, "async");
+        QCOMPARE(call(d, "/throws").status, ApiStatus::InternalServerError);
+    }
+};
+
+class SessionTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    // peek() must not count as activity: the live stream would otherwise keep an
+    // abandoned session alive forever.
+    void peekDoesNotExtend()
+    {
+        SessionStore s(2);
+        const QString peeked = s.createSession();
+        const QString used   = s.createSession();
+        QVERIFY(s.peek(peeked));
+        QVERIFY(!s.peek("unknown"));
+        for(int i = 0; i < 4; ++i)
+        {
+            QTest::qWait(1000);
+            s.peek(peeked);
+            QVERIFY(s.validate(used));
+        }
+        QVERIFY(!s.peek(peeked));
+        s.drop(used);
+        QVERIFY(!s.peek(used));
+    }
+};
+
+// Talks to a real IpcServer the way a (possibly compromised) web process would.
+class IpcServerTest : public QObject
+{
+    Q_OBJECT
+private:
+    std::unique_ptr<IpcServer> m_server;
+
+    struct Conn
+    {
+        QLocalSocket sock;
+        FrameReader  reader{ipc::kMaxResponseHeader, ipc::kMaxResponseBody};
+
+        Conn()
+        {
+            sock.connectToServer(ipc::socketPath());
+            sock.waitForConnected(2000);
+        }
+        Frame read()
+        {
+            Frame f;
+            const bool got = QTest::qWaitFor([&]() {
+                reader.append(sock.readAll());
+                return reader.next(f) == FrameReader::Result::Ready;
+            }, 5000);
+            return got ? f : Frame{{{"type", "TIMEOUT"}}, {}};
+        }
+        Frame request(const QString &method, const QString &path, const QString &session = {},
+                      const QString &csrf = {}, const QByteArray &body = {})
+        {
+            sock.write(ipc::encode({{"type", "request"}, {"id", 7}, {"method", method}, {"path", path},
+                                    {"session", session}, {"csrf", csrf}, {"client", "192.0.2.1"}}, body));
+            return read();
+        }
+        bool dropped()
+        {
+            return QTest::qWaitFor([&]() { return sock.state() == QLocalSocket::UnconnectedState; }, 5000);
+        }
+    };
+
+private slots:
+    void initTestCase()
+    {
+        m_server = std::make_unique<IpcServer>(nullptr);
+        QVERIFY(m_server->isListening());
+    }
+
+    void hello()
+    {
+        Conn c;
+        const Frame f = c.read();
+        QCOMPARE(f.header["type"].toString(), "hello");
+        QCOMPARE(f.header["protocol"].toInt(), ipc::kProtocolVersion);
+        QVERIFY(f.header["web"].toObject()["port"].toInt() > 0);
+        QCOMPARE(f.header["tls"].toObject()["enabled"].toBool(), false);
+    }
+
+    void authFlow()
+    {
+        Conn c;
+        c.read();   // hello
+
+        QCOMPARE(c.request("GET", "/api/health").header["status"].toInt(), 200);
+        for(const char *p : {"/api/jobs", "/api/prefs", "/api/devices", "/api/browse", "/api/logs/main"})
+            QCOMPARE(c.request("GET", p).header["status"].toInt(), 401);
+        QCOMPARE(c.request("PUT", "/api/prefs").header["status"].toInt(), 401);
+        QCOMPARE(c.request("PATCH", "/api/prefs").header["status"].toInt(), 405);
+
+        const Frame setup = c.request("POST", "/api/setup", {}, {}, "{\"password\":\"unit-test-pw\"}");
+        QCOMPARE(setup.header["status"].toInt(), 200);
+        const QJsonObject s = setup.header["session"].toObject();
+        QCOMPARE(s["action"].toString(), "set");
+        QCOMPARE(s["maxAge"].toInt(), 3600);
+        const QString token = s["token"].toString();
+        const QString csrf  = QJsonDocument::fromJson(setup.body).object()["csrf"].toString();
+        QVERIFY(!token.isEmpty() && !csrf.isEmpty());
+
+        QCOMPARE(c.request("POST", "/api/setup", {}, {}, "{\"password\":\"take-it-over\"}").header["status"].toInt(), 403);
+        QCOMPARE(c.request("GET", "/api/jobs", token).header["status"].toInt(), 200);
+        QCOMPARE(c.request("PUT", "/api/prefs", token).header["status"].toInt(), 403);          // no CSRF
+        QCOMPARE(c.request("PUT", "/api/prefs", token, "nope", "{}").header["status"].toInt(), 403);
+        QCOMPARE(c.request("PUT", "/api/prefs", token, csrf, "{}").header["status"].toInt(), 200);
+
+        // Live events: only with a valid session, and they end with it.
+        c.sock.write(ipc::encode({{"type", "subscribe"}, {"id", 20}, {"session", "forged"}}));
+        QCOMPARE(c.read().header["ok"].toBool(), false);
+        c.sock.write(ipc::encode({{"type", "subscribe"}, {"id", 21}, {"session", token}}));
+        QCOMPARE(c.read().header["ok"].toBool(), true);
+
+        appendLog("first");
+        const Frame ev = c.read();
+        QCOMPARE(ev.header["type"].toString(), "event");
+        QCOMPARE(ev.header["ids"].toArray(), QJsonArray({21}));
+        QVERIFY(ev.body.contains("first"));
+
+        const Frame out = c.request("POST", "/api/auth/logout", token, csrf);
+        QCOMPARE(out.header["session"].toObject()["action"].toString(), "clear");
+        QCOMPARE(c.request("GET", "/api/jobs", token).header["status"].toInt(), 401);
+        appendLog("second");
+        QCOMPARE(c.read().header["type"].toString(), "unsubscribed");
+    }
+
+    void misbehavingPeersAreDropped()
+    {
+        const QList<QByteArray> bad{
+            prefix(ipc::kMaxRequestHeader + 1, 0),
+            prefix(2, ipc::kMaxRequestBody + 1),
+            prefix(4, 0) + "nope",
+            ipc::encode({{"type", "bogus"}}),
+        };
+        for(const QByteArray &b : bad)
+        {
+            Conn c;
+            QCOMPARE(c.read().header["type"].toString(), "hello");
+            c.sock.write(b);
+            QVERIFY(c.dropped());
+        }
+        Conn ok;   // and the server is still fine
+        QCOMPARE(ok.read().header["type"].toString(), "hello");
+    }
+
+    // Peer vanishes while an asynchronous handler is still running.
+    void disconnectDuringRequest()
+    {
+        {
+            Conn c;
+            c.read();
+            c.sock.write(ipc::encode({{"type", "request"}, {"id", 1}, {"method", "POST"},
+                                      {"path", "/api/pbs/test"}, {"session", "x"}}));
+            c.sock.waitForBytesWritten(1000);
+        }
+        QTest::qWait(200);
+        Conn ok;
+        QCOMPARE(ok.read().header["type"].toString(), "hello");
+    }
+
+    void secondDaemonDoesNotStealTheSocket()
+    {
+        IpcServer other(nullptr);
+        QVERIFY(!other.isListening());
+        Conn c;
+        QCOMPARE(c.read().header["type"].toString(), "hello");
+    }
+
+    void cleanupTestCase() { m_server.reset(); }
+
+private:
+    static void appendLog(const QByteArray &line)
+    {
+        QFile f(QFileInfo(qEnvironmentVariable("TIBACKUP_CONF")).absolutePath() + "/logs/tibackup.log");
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(line + "\n");
+    }
+};
+
+int main(int argc, char *argv[])
+{
+    // Throwaway config tree and socket; must be set before anything reads them.
+    static QTemporaryDir dir;
+    qputenv("TIBACKUP_CONF", (dir.path() + "/main.conf").toLocal8Bit());
+    qputenv("TIBACKUP_WEB_SOCKET", (dir.path() + "/web.sock").toLocal8Bit());
+
+    QCoreApplication app(argc, argv);
+
+    int status = 0;
+    { FrameTest t;      status |= QTest::qExec(&t, argc, argv); }
+    { DispatcherTest t; status |= QTest::qExec(&t, argc, argv); }
+    { SessionTest t;    status |= QTest::qExec(&t, argc, argv); }
+    { IpcServerTest t;  status |= QTest::qExec(&t, argc, argv); }
+    return status;
+}
+
+#include "tst_webipc.moc"

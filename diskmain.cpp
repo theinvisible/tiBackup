@@ -40,7 +40,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 
 DiskMain::DiskMain(QObject *parent) : QObject(parent)
 {
-    std::cout << "Starting tiBackup Server " << QString(tibackup_config::version).toStdString() << std::endl;
+    std::cout << "Starting tiBackup Server " << TIBACKUP_VERSION << std::endl;
 
     manager = new backupManager(this);
 
