@@ -21,6 +21,7 @@
 #include "ticonf.h"
 #include "pbsclient.h"
 #include "tibackupscheduler.h"
+#include "obj/devicedisk.h"
 #include "obj/pbserver.h"
 #include "obj/tibackupjob.h"
 #include "webserver/auth/passwordhash.h"
@@ -326,6 +327,114 @@ private slots:
     }
 };
 
+// ---------------------------------------------------------------------------
+// Partitions of a disk: numbering gaps, logical partitions, device names. blkid
+// works on files as well, so the "disks" are small hand-made images.
+// ---------------------------------------------------------------------------
+class PartitionTest : public QObject
+{
+    Q_OBJECT
+
+    struct Entry { int type; quint32 start; quint32 sectors; };
+
+    static void putTable(QByteArray &img, qsizetype sector, const QList<Entry> &entries)
+    {
+        for(qsizetype i = 0; i < entries.size(); ++i)
+        {
+            char *e = img.data() + sector * 512 + 446 + i * 16;
+            e[4] = char(entries[i].type);
+            qToLittleEndian<quint32>(entries[i].start, e + 8);
+            qToLittleEndian<quint32>(entries[i].sectors, e + 12);
+        }
+        img[sector * 512 + 510] = char(0x55);
+        img[sector * 512 + 511] = char(0xAA);
+    }
+    static void write(const QString &path, const QByteArray &data)
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(data), data.size());
+    }
+    // Swap space is the simplest signature with a UUID; its last digits are `id`.
+    static void writePartition(const QString &path, int id)
+    {
+        QByteArray d(64 * 1024, '\0');
+        qToLittleEndian<quint32>(1, d.data() + 1024);    // version
+        qToLittleEndian<quint32>(15, d.data() + 1028);   // last page
+        d[1036 + 15] = char(id);
+        d.replace(4086, 10, "SWAPSPACE2");
+        write(path, d);
+    }
+    static QStringList found(const QString &disk)
+    {
+        DeviceDisk d;
+        d.devname = disk;
+        d.readPartitions();
+        QStringList out;
+        for(const DeviceDiskPartition &p : d.partitions)
+            out << p.name.mid(disk.size()) + '=' + p.uuid.right(2) + '/' + p.type;
+        return out;
+    }
+    static QByteArray image() { return QByteArray(200 * 512, '\0'); }
+
+private slots:
+    void gap()
+    {
+        QTemporaryDir dir;
+        const QString disk = dir.filePath("disk");
+        QByteArray img = image();
+        putTable(img, 0, { { 0x83, 10, 20 }, { 0, 0, 0 }, { 0x83, 40, 20 } });
+        write(disk, img);
+        writePartition(disk + "1", 0x11);
+        writePartition(disk + "3", 0x33);
+        QCOMPARE(found(disk), (QStringList{ "1=11/swap", "3=33/swap" }));
+    }
+    void logical()
+    {
+        QTemporaryDir dir;
+        const QString disk = dir.filePath("disk");
+        QByteArray img = image();
+        putTable(img, 0, { { 0x83, 10, 20 }, { 0x05, 40, 100 } });
+        putTable(img, 40, { { 0x83, 5, 20 }, { 0x05, 50, 50 } });   // EBR: next one relative to 40
+        putTable(img, 90, { { 0x83, 5, 20 } });
+        write(disk, img);
+        for(const int n : { 1, 2, 5, 6 })   // 2 is the extended one
+            writePartition(disk + QString::number(n), n);
+        QCOMPARE(found(disk), (QStringList{ "1=01/swap", "5=05/swap", "6=06/swap" }));
+    }
+    void diskNameEndsWithADigit()
+    {
+        QTemporaryDir dir;
+        const QString disk = dir.filePath("disk0");
+        QByteArray img = image();
+        putTable(img, 0, { { 0x83, 10, 20 } });
+        write(disk, img);
+        writePartition(disk + "1", 0xBB);   // another disk: "disk01"
+        writePartition(disk + "p1", 0x11);
+        QCOMPARE(found(disk), QStringList{ "p1=11/swap" });
+    }
+    void unusualInput()
+    {
+        QTemporaryDir dir;
+        // Used to overflow a buffer of 50 bytes.
+        const QString deep = dir.filePath(QString(100, 'x'));
+        QVERIFY(QDir().mkpath(deep));
+        const QString disk = deep + "/disk";
+        QByteArray img = image();
+        putTable(img, 0, { { 0x83, 10, 20 }, { 0x83, 40, 20 } });
+        write(disk, img);
+        writePartition(disk + "2", 0x22);   // no device for number 1
+        QCOMPARE(found(disk), QStringList{ "2=22/swap" });
+
+        QCOMPARE(found(dir.filePath("missing")), QStringList());
+        write(dir.filePath("empty"), image());
+        QCOMPARE(found(dir.filePath("empty")), QStringList());
+        DeviceDisk none;
+        none.readPartitions();
+        QVERIFY(none.partitions.isEmpty());
+    }
+};
+
 int main(int argc, char *argv[])
 {
     // Redirect the whole config tree into a throwaway dir BEFORE any tiConfMain
@@ -341,6 +450,7 @@ int main(int argc, char *argv[])
     { PasswordHashTest t;  status |= QTest::qExec(&t, argc, argv); }
     { PbsBackupIdTest t;   status |= QTest::qExec(&t, argc, argv); }
     { SchedulerTest t;     status |= QTest::qExec(&t, argc, argv); }
+    { PartitionTest t;     status |= QTest::qExec(&t, argc, argv); }
     return status;
 }
 

@@ -134,6 +134,18 @@ check(not overlap, "never two backups on the same disk")
 check(together, "the other disk is backed up at the same time")
 check(all(s == "finished" for s in st.values()), "all of them finish: %r" % st)
 
+# --- target on a logical partition ---------------------------------------------------
+devs = [p for d in json.loads(call("GET", "/api/devices")[1]) for p in d["partitions"]]
+check(any(p["uuid"] == os.environ["UUID4"] and p["name"].endswith("p5") for p in devs), "logical partition 5 is listed")
+call("POST", "/api/jobs", {"name": "e2e-logical", "device": "loop", "partition_uuid": os.environ["UUID4"], "intervalType": 0,
+     "pbs": False, "ssh": False, "backupdirs": [{"source": "/src-data/", "dest": "%MNTBACKUPDIR%/e2e-logical"}]})
+call("POST", "/api/jobs/e2e-logical/start")
+for _ in range(60):
+    time.sleep(1)
+    status = json.loads(call("GET", "/api/jobs/e2e-logical")[1]).get("status")
+    if status not in ("running", "waiting", "standby"): break
+check(status == "finished", "backup to a logical partition: %r" % status)
+
 # --- hotplug job: created now, RUN automatically by the shell's re-attach ----------
 hpjob = {"name": "e2e-hpjob", "device": "loop", "partition_uuid": UUID2,
          "backupdirs": [{"source": "/src-data/", "dest": "%MNTBACKUPDIR%/hp"}],

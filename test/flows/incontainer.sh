@@ -48,21 +48,30 @@ make_loop() {
 }
 read L1 UUID1 < <(make_loop /disk1.img); echo "  ssh target:     $L1 uuid=$UUID1"
 read L2 UUID2 < <(make_loop /disk2.img); echo "  hotplug target: $L2 uuid=$UUID2"
-# One disk with two partitions, for the jobs that have to wait for each other.
-truncate -s 200M /disk3.img; printf 'label: gpt\n,90M,L\n,90M,L\n' | sfdisk -q /disk3.img
+# One disk with two partitions, for the jobs that have to wait for each other. Numbered
+# 1 and 3: partitions behind a gap must be found as well.
+truncate -s 200M /disk3.img; printf 'label: gpt\n1: size=90M\n3: size=90M\n' | sfdisk -q /disk3.img
 L3=$(losetup -fP --show /disk3.img); b3=$(basename "$L3")
 udevadm trigger --action=add >/dev/null 2>&1 || true; udevadm settle -t 10 >/dev/null 2>&1 || true
-for n in 1 2; do
+for n in 1 3; do
   [ -e "${L3}p$n" ] || mknod "${L3}p$n" b $(sed 's/:/ /' "/sys/block/$b3/${b3}p$n/dev")
   mkfs.ext4 -F -q "${L3}p$n"
 done
 udevadm trigger --action=add >/dev/null 2>&1 || true; udevadm settle -t 10 >/dev/null 2>&1 || true
-UUID3A=$(blkid -s UUID -o value "${L3}p1"); UUID3B=$(blkid -s UUID -o value "${L3}p2")
+UUID3A=$(blkid -s UUID -o value "${L3}p1"); UUID3B=$(blkid -s UUID -o value "${L3}p3")
 echo "  shared disk:    $L3 uuids=$UUID3A $UUID3B"
-[ -n "$UUID1" ] && [ -n "$UUID2" ] && [ -n "$UUID3A" ] && [ -n "$UUID3B" ] || { echo "FAIL: could not create loop targets"; exit 1; }
+# An MBR disk whose only file system is on a logical partition (always number 5 and up).
+truncate -s 100M /disk4.img; printf 'label: dos\n1: size=90M,type=5\n5: size=80M,type=83\n' | sfdisk -q /disk4.img
+L4=$(losetup -fP --show /disk4.img); b4=$(basename "$L4")
+udevadm trigger --action=add >/dev/null 2>&1 || true; udevadm settle -t 10 >/dev/null 2>&1 || true
+[ -e "${L4}p5" ] || mknod "${L4}p5" b $(sed 's/:/ /' "/sys/block/$b4/${b4}p5/dev")
+mkfs.ext4 -F -q "${L4}p5"
+udevadm trigger --action=add >/dev/null 2>&1 || true; udevadm settle -t 10 >/dev/null 2>&1 || true
+UUID4=$(blkid -s UUID -o value "${L4}p5"); echo "  logical:        $L4 uuid=$UUID4"
+[ -n "$UUID4" ] && [ -n "$UUID1" ] && [ -n "$UUID2" ] && [ -n "$UUID3A" ] && [ -n "$UUID3B" ] || { echo "FAIL: could not create loop targets"; exit 1; }
 # Detach the hotplug target so re-attaching it later triggers the udev add event.
 # Loop devices belong to the host and would outlive the container. Detach only ours.
-trap 'for i in /disk[123].img; do losetup -n -O NAME -j $i | xargs -r -n1 losetup -d; done' EXIT
+trap 'for i in /disk[1234].img; do losetup -n -O NAME -j $i | xargs -r -n1 losetup -d; done' EXIT
 losetup -d "$L2"; udevadm settle -t 10 >/dev/null 2>&1 || true
 
 echo "########## 4. in-container sshd + root key + seed data ##########"
@@ -92,11 +101,11 @@ for i in $(seq 1 30); do
 done
 
 echo "########## 6. SSH flow + hotplug-job setup (API) ##########"
-UUID1="$UUID1" UUID2="$UUID2" UUID3A="$UUID3A" UUID3B="$UUID3B" SSH_KEY=/root/.ssh/tibackup_e2e python3 /test/flows-test.py || RC=1
+UUID1="$UUID1" UUID2="$UUID2" UUID3A="$UUID3A" UUID3B="$UUID3B" UUID4="$UUID4" SSH_KEY=/root/.ssh/tibackup_e2e python3 /test/flows-test.py || RC=1
 
 mkdir -p /chk
-for spec in "1 q-first" "1 q-script" "2 q-other"; do
-  set -- $spec; mount -o ro "${L3}p$1" /chk
+for spec in "${L3}p1 q-first" "${L3}p1 q-script" "${L3}p3 q-other" "${L4}p5 e2e-logical"; do
+  set -- $spec; mount -o ro "$1" /chk
   if cmp -s "/chk/$2/hello.txt" /src-data/hello.txt; then echo "  PASS  $2: data arrived on the drive"; else echo "  FAIL  $2: data is missing"; RC=1; fi
   umount /chk
 done
