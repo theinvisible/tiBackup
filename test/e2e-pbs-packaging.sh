@@ -86,7 +86,9 @@ sleep 2
 
 say "configure PBS server + packaging job (spaced dest) and run it"
 docker exec "$PVE" rm -rf "$DEST"
-FINAL=$(BASE_URL="$BASE_URL" ADMIN_PW="$ADMIN_PW" DS="$DS" DEST="$DEST" python3 - <<'PY'
+# Empty if a password is already set.
+SETUP_CODE=$(sudo "$REPO/test/run-e2e-daemon.sh" setupcode 2>/dev/null | sed -n 's/.*Setup code: *//p')
+FINAL=$(SETUP_CODE="$SETUP_CODE" BASE_URL="$BASE_URL" ADMIN_PW="$ADMIN_PW" DS="$DS" DEST="$DEST" python3 - <<'PY'
 import json, os, time, urllib.request, urllib.error, http.cookiejar, sys
 B=os.environ["BASE_URL"]; cj=http.cookiejar.CookieJar()
 op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj)); csrf=None
@@ -98,7 +100,7 @@ def call(m,p,b=None):
     try: x=op.open(r,timeout=180); return x.status,x.read().decode()
     except urllib.error.HTTPError as e: return e.code,e.read().decode()
 st=json.loads(call("GET","/api/auth/status")[1])
-t=call("POST","/api/setup",{"password":os.environ["ADMIN_PW"]})[1] if st.get("setupRequired") else call("POST","/api/auth/login",{"password":os.environ["ADMIN_PW"]})[1]
+t=call("POST","/api/setup",{"password":os.environ["ADMIN_PW"],"code":os.environ["SETUP_CODE"]})[1] if st.get("setupRequired") else call("POST","/api/auth/login",{"password":os.environ["ADMIN_PW"]})[1]
 csrf=json.loads(t)["csrf"]
 # find the test USB partition (/dev/sda1) uuid - the daemon must mount a real partition
 devs=json.loads(call("GET","/api/devices")[1]); part=None

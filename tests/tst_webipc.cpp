@@ -43,6 +43,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "ticonf.h"
 #include "webserver/apidispatcher.h"
 #include "webserver/auth/sessionstore.h"
+#include "webserver/auth/setupcode.h"
 #include "webserver/ipcserver.h"
 
 using ipc::Frame;
@@ -230,10 +231,11 @@ private:
             return got ? f : Frame{{{"type", "TIMEOUT"}}, {}};
         }
         Frame request(const QString &method, const QString &path, const QString &session = {},
-                      const QString &csrf = {}, const QByteArray &body = {})
+                      const QString &csrf = {}, const QByteArray &body = {},
+                      const QString &client = "192.0.2.1")
         {
             sock.write(ipc::encode({{"type", "request"}, {"id", 7}, {"method", method}, {"path", path},
-                                    {"session", session}, {"csrf", csrf}, {"client", "192.0.2.1"}}, body));
+                                    {"session", session}, {"csrf", csrf}, {"client", client}}, body));
             return read();
         }
         bool dropped()
@@ -270,7 +272,28 @@ private slots:
         QCOMPARE(c.request("PUT", "/api/prefs").header["status"].toInt(), 401);
         QCOMPARE(c.request("PATCH", "/api/prefs").header["status"].toInt(), 405);
 
-        const Frame setup = c.request("POST", "/api/setup", {}, {}, "{\"password\":\"unit-test-pw\"}");
+        // First-run setup: only with the code that root can read.
+        tiConfMain cfg;
+        const QString code = setupcode::pending(cfg);
+        QVERIFY(!code.isEmpty());
+        const auto trySetup = [&](const QString &with, const QString &client, const char *pw = "unit-test-pw") {
+            return c.request("POST", "/api/setup", {}, {},
+                             QJsonDocument(QJsonObject{{"password", pw}, {"code", with}}).toJson(), client);
+        };
+        const Frame status = c.request("GET", "/api/auth/status");
+        QVERIFY(QJsonDocument::fromJson(status.body).object()["setupRequired"].toBool());
+        QVERIFY(!status.body.contains(code.toUtf8()));
+        const Frame noCode = c.request("POST", "/api/setup", {}, {}, "{\"password\":\"take-it-over\"}");
+        QCOMPARE(noCode.header["status"].toInt(), 403);
+        QVERIFY(noCode.body.contains("--setup-code") && !noCode.body.contains(code.toUtf8()));
+        for(int i = 0; i < 6; ++i)
+            QCOMPARE(trySetup(code, "192.0.2.9", "short").header["status"].toInt(), 400);   // not an attempt
+        for(int i = 0; i < 5; ++i)
+            QCOMPARE(trySetup("AAAA-BBBB-CCCC", "192.0.2.9").header["status"].toInt(), 403);
+        QCOMPARE(trySetup(code, "192.0.2.9").header["status"].toInt(), 429);   // locked out, even with the code
+        QCOMPARE(setupcode::pending(cfg), code);
+
+        const Frame setup = trySetup(code.toLower().remove('-'), "192.0.2.1");
         QCOMPARE(setup.header["status"].toInt(), 200);
         const QJsonObject s = setup.header["session"].toObject();
         QCOMPARE(s["action"].toString(), "set");
@@ -279,7 +302,10 @@ private slots:
         const QString csrf  = QJsonDocument::fromJson(setup.body).object()["csrf"].toString();
         QVERIFY(!token.isEmpty() && !csrf.isEmpty());
 
-        QCOMPARE(c.request("POST", "/api/setup", {}, {}, "{\"password\":\"take-it-over\"}").header["status"].toInt(), 403);
+        QVERIFY(!QFile::exists(QFileInfo(qEnvironmentVariable("TIBACKUP_CONF")).absolutePath() + "/setup-code"));
+        QCOMPARE(trySetup(code, "192.0.2.1").header["status"].toInt(), 403);
+        // The lockout applies to the setup only.
+        QCOMPARE(c.request("POST", "/api/auth/login", {}, {}, "{\"password\":\"unit-test-pw\"}", "192.0.2.9").header["status"].toInt(), 200);
         QCOMPARE(c.request("GET", "/api/jobs", token).header["status"].toInt(), 200);
         QCOMPARE(c.request("PUT", "/api/prefs", token).header["status"].toInt(), 403);          // no CSRF
         QCOMPARE(c.request("PUT", "/api/prefs", token, "nope", "{}").header["status"].toInt(), 403);

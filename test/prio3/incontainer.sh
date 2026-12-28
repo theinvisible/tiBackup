@@ -126,8 +126,24 @@ chk '[ "$(runuser -u nobody -- python3 /tmp/peer.py)" = DENIED ]'       "socket 
 chk '[ "$(python3 /tmp/peer.py)" = REJECTED ]'                          "peer-credential check rejects any other uid"
 chk '! /usr/lib/tibackup/tibackup-web 2>/dev/null'                      "tibackup-web refuses to run as root"
 
+echo "########## 7c. first-run setup needs the code that only root can read ##########"
+CODE=$(tr -d '\r' </tmp/inst-app.log | sed -n 's/^ *Setup code: *//p')   # dpkg runs in a pty
+grep -A2 "set the admin password in the web UI" /tmp/inst-app.log | sed 's/^/    /' || true
+chk '[ -n "$CODE" ]'                                                   "installation shows the setup code"
+chk 'grep -q "Address: *https://$(hostname):8877/" /tmp/inst-app.log'  "installation shows the address"
+chk '[ "$(tiBackup --setup-code | sed -n "s/^ *Setup code: *//p")" = "$CODE" ]' "tiBackup --setup-code shows the same code"
+chk '! runuser -u tibackup-web -- /usr/bin/tiBackup --setup-code 2>/dev/null | grep -q code' "tibackup-web cannot read the code"
+chk '[ "$(stat -c "%U %a" /etc/tibackup/setup-code)" = "root 600" ] && ! runuser -u tibackup-web -- cat /etc/tibackup/setup-code 2>/dev/null' "the code file is root-only"
+chk '! grep -rq "$CODE" /var/log/tibackup'                             "the code is not in the tiBackup log"
+LAN=$(hostname -I | cut -d" " -f1)
+post() { curl -sk -o /dev/null -w "%{http_code}" -d "$1" "https://$LAN:8899/api/setup"; }
+chk '[ "$(post "{\"password\":\"take-it-over\"}")" = 403 ]'          "setup over the network without the code is refused"
+
 echo "########## 8. web hardening: SMTP write-only, From, CSP header, cookie ##########"
 python3 /test/api-test.py || RC=1
+
+chk '[ -z "$(tiBackup --setup-code 2>/dev/null)" ]'                      "no setup code once a password is set"
+chk '! grep -rq "$CODE" /etc/tibackup'                                 "the used code is gone"
 
 echo "  --- raw headers (CSP + Set-Cookie) ---"
 HDRS=$(curl -skD - -o /dev/null "https://127.0.0.1:8899/")

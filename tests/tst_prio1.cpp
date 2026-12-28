@@ -25,6 +25,7 @@
 #include "obj/pbserver.h"
 #include "obj/tibackupjob.h"
 #include "webserver/auth/passwordhash.h"
+#include "webserver/auth/setupcode.h"
 
 // ---------------------------------------------------------------------------
 // Config store: value semantics + concurrency (the use-after-free fix).
@@ -328,6 +329,76 @@ private slots:
 };
 
 // ---------------------------------------------------------------------------
+// One-time code for the first-run setup.
+// ---------------------------------------------------------------------------
+class SetupCodeTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    void format()
+    {
+        static const QRegularExpression re("\\A[2-9A-HJKMNP-Z]{4}(-[2-9A-HJKMNP-Z]{4}){2}\\z");
+        QSet<QString> codes;
+        QSet<QChar> used;
+        for(int i = 0; i < 500; ++i)
+        {
+            const QString c = setupcode::generate();
+            QVERIFY2(re.match(c).hasMatch(), qPrintable(c));
+            codes << c;
+            for(const QChar ch : c)
+                used << ch;
+        }
+        QCOMPARE(codes.size(), 500);
+        QCOMPARE(used.size(), 31 + 1);   // whole alphabet + dash
+    }
+    void matching()
+    {
+        QVERIFY(setupcode::matches("K7QM-2XPD-9FHT", "K7QM-2XPD-9FHT"));
+        QVERIFY(setupcode::matches(" k7qm2xpd 9fht\n", "K7QM-2XPD-9FHT"));
+        QVERIFY(!setupcode::matches("K7QM-2XPD-9FHU", "K7QM-2XPD-9FHT"));
+        QVERIFY(!setupcode::matches("K7QM", "K7QM-2XPD-9FHT"));
+        for(const char *nothing : { "", "-", "  " })
+            QVERIFY(!setupcode::matches(nothing, ""));
+        QVERIFY(!setupcode::matches("", "K7QM-2XPD-9FHT"));
+    }
+    // The daemon and the package installation ask for the first code at the same time.
+    void simultaneousCallers()
+    {
+        for(int round = 0; round < 50; ++round)
+        {
+            std::atomic<bool> go{false};
+            QString got[4];
+            std::vector<std::thread> threads;
+            for(QString &g : got)
+                threads.emplace_back([&go, &g] { tiConfMain cfg; while(!go) {} g = setupcode::ensure(cfg); });
+            go = true;
+            for(std::thread &t : threads)
+                t.join();
+            for(const QString &g : got)
+                QVERIFY(!g.isEmpty() && g == got[0]);
+            setupcode::clear();
+        }
+    }
+    void lifecycle()
+    {
+        tiConfMain cfg;
+        QVERIFY(setupcode::pending(cfg).isEmpty());
+        const QString code = setupcode::ensure(cfg);
+        QVERIFY(!code.isEmpty());
+        { tiConfMain other; QCOMPARE(setupcode::ensure(other), code); }   // stable
+        cfg.setValue("web/passhash", "x");
+        QVERIFY(setupcode::pending(cfg).isEmpty());    // useless once a password is set
+        QVERIFY(setupcode::ensure(cfg).isEmpty());
+        setupcode::clear();
+        cfg.setValue("web/passhash", "");
+        QVERIFY(setupcode::pending(cfg).isEmpty());
+        QVERIFY(setupcode::ensure(cfg) != code);       // a new setup gets a new code
+        setupcode::clear();
+        cfg.sync();
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Partitions of a disk: numbering gaps, logical partitions, device names. blkid
 // works on files as well, so the "disks" are small hand-made images.
 // ---------------------------------------------------------------------------
@@ -450,6 +521,7 @@ int main(int argc, char *argv[])
     { PasswordHashTest t;  status |= QTest::qExec(&t, argc, argv); }
     { PbsBackupIdTest t;   status |= QTest::qExec(&t, argc, argv); }
     { SchedulerTest t;     status |= QTest::qExec(&t, argc, argv); }
+    { SetupCodeTest t;     status |= QTest::qExec(&t, argc, argv); }
     { PartitionTest t;     status |= QTest::qExec(&t, argc, argv); }
     return status;
 }

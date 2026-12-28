@@ -34,6 +34,8 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "logging.h"
 #include "webserver/ipcserver.h"
 #include "webserver/auth/passwordhash.h"
+#include "webserver/auth/setupcode.h"
+#include "webserver/webconfig.h"
 
 // Headless provisioning of the web admin password: `tiBackup --set-web-password`
 // (run as root). Reads the new password from stdin and stores a salted hash in
@@ -58,8 +60,41 @@ static int setWebPassword()
     cfg.setValue("web/salt", QString::fromLatin1(salt));
     cfg.setValue("web/passhash", passwordhash::hash(pw, salt));
     cfg.sync();
+    setupcode::clear();
 
     err << "Web admin password updated.\n";
+    return 0;
+}
+
+// Show what is needed for the first-run setup in the browser: `tiBackup --setup-code`
+// (run as root; the package postinst calls it, too). Works whether or not the daemon is
+// running. Prints nothing to stdout once a password is set.
+static int showSetupCode()
+{
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    tiConfMain cfg;
+    if(!cfg.isValid())
+    {
+        err << "Cannot access " << tibackup_config::mainConfigFile() << ", please run this as root.\n";
+        return 1;
+    }
+    if(!cfg.getValue("web/passhash").toString().isEmpty())
+    {
+        err << "The web admin password is already set, no setup code is needed. "
+               "To change it: tiBackup --set-web-password\n";
+        return 0;
+    }
+    const QString code = setupcode::ensure(cfg);
+    if(code.isEmpty())
+    {
+        err << "Could not save a setup code next to " << tibackup_config::mainConfigFile() << ".\n";
+        return 1;
+    }
+    out << "tiBackup: set the admin password in the web UI to finish the installation.\n"
+        << "  Address:    " << readWebConfig().url() << "\n"
+        << "  Setup code: " << code << "\n";
     return 0;
 }
 
@@ -118,6 +153,9 @@ int main(int argc, char *argv[])
 
     if(a.arguments().contains(QStringLiteral("--set-web-password")))
         return setWebPassword();
+
+    if(a.arguments().contains(QStringLiteral("--setup-code")))
+        return showSetupCode();
 
     if(a.arguments().contains(QStringLiteral("--regenerate-web-cert")))
         return regenerateWebCert();

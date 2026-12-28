@@ -49,4 +49,10 @@ esac
 
 #DEBHELPER#
 
+# A new installation has no admin password yet: show where to set it, and the code that
+# proves that it is really the admin who does. Silent if a password is already set.
+if [ "$1" = configure ]; then
+    /usr/bin/tiBackup --setup-code 2>/dev/null || true
+fi
+
 exit 0

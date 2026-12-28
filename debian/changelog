@@ -8,6 +8,10 @@ tibackup (0.9.4) unstable; urgency=medium
     when several jobs start on hotplug; different drives are still backed up at the same
     time. A job that has to wait is shown as "waiting" and can be cancelled. A drive
     can no longer be unmounted from the web UI while a backup to it is running.
+  * Security: the first-run setup page asks for a one-time code that only root can
+    read. New installations listen on all interfaces, so anybody on the network could
+    set the admin password first. The code is shown at the end of the installation and
+    by `sudo tiBackup --setup-code`. Nothing changes where a password is already set.
   * Security: jobs, SSH servers and paths are checked before they are saved. Values
     that ssh or rsync would take for an option are rejected; they allowed anyone
     logged in to the web UI to run commands as root.

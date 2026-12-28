@@ -33,6 +33,8 @@
       <img src="img/tibackup.png" alt="tiBackup" class="auth-logo">
       <h1>Welcome to tiBackup</h1>
       <p class="muted">Set an administrator password to secure the web interface.</p>
+      <label>Setup code<input x-model="setupCode" class="mono" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+        <span class="small muted">Shown at the end of the installation, or run on the server: <span class="mono">sudo tiBackup --setup-code</span></span></label>
       <label>New password<input type="password" x-model="setupPw" autocomplete="new-password" required></label>
       <label>Repeat password<input type="password" x-model="setupPw2" autocomplete="new-password" required></label>
       <p class="error" x-show="setupErr" x-text="setupErr"></p>

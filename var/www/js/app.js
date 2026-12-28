@@ -47,7 +47,7 @@ function app() {
 
     // auth forms
     loginPw: "", loginErr: "",
-    setupPw: "", setupPw2: "", setupErr: "",
+    setupCode: "", setupPw: "", setupPw2: "", setupErr: "",
 
     // dashboard data
     health: {}, jobs: [],
@@ -125,8 +125,8 @@ function app() {
       if (this.setupPw !== this.setupPw2) { this.setupErr = "Passwords do not match."; return; }
       this.busy = true;
       try {
-        const r = await api.post("/api/setup", { password: this.setupPw });
-        api.csrf = r.csrf; this.setupPw = this.setupPw2 = "";
+        const r = await api.post("/api/setup", { password: this.setupPw, code: this.setupCode });
+        api.csrf = r.csrf; this.setupPw = this.setupPw2 = this.setupCode = "";
         await this.enterApp();
       } catch (e) { this.setupErr = e.message; }
       this.busy = false;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Script-defang API checks against the installed daemon (run inside the container).
-import json, os, ssl, sys, time, urllib.error, urllib.request, http.cookiejar
+import json, os, ssl, sys, time, urllib.error, urllib.request, http.cookiejar, subprocess
 
 PORT = os.environ.get("PORT", "8899")
 PART = os.environ["PART_UUID"]
@@ -38,8 +38,13 @@ def check(c, m):
     print(("  PASS  " if c else "  FAIL  ") + m)
     passed += 1 if c else 0; failed += 0 if c else 1
 
+def setup_code():
+    """The one-time code for the first-run setup; needs root, as in a real install."""
+    out = subprocess.check_output(["tiBackup", "--setup-code"], text=True, stderr=subprocess.DEVNULL)
+    return out.split("Setup code:")[1].split()[0]
+
 st = json.loads(call("GET", "/api/auth/status")[1])
-txt = call("POST", "/api/setup", {"password": "e2e-admin-pw"})[1] if st.get("setupRequired") \
+txt = call("POST", "/api/setup", {"password": "e2e-admin-pw", "code": setup_code()})[1] if st.get("setupRequired") \
       else call("POST", "/api/auth/login", {"password": "e2e-admin-pw"})[1]
 csrf = json.loads(txt)["csrf"]
 

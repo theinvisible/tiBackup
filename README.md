@@ -86,11 +86,13 @@ The packages are also attached to each
 
 This installs the `tibackupd` and `tibackup-web` systemd services and **enables and
 starts them automatically**. A **self-signed TLS certificate is generated on install**,
-so the web UI comes up over **HTTPS on all interfaces** (port 8877). Set an admin
-password and open it in your browser:
+so the web UI comes up over **HTTPS on all interfaces** (port 8877). The installation ends
+with the address and a one-time setup code: open the page, enter the code and choose an
+admin password. On the command line:
 
 ```bash
-sudo tiBackup --set-web-password          # or use the first-run setup screen
+sudo tiBackup --setup-code                # show the address and the setup code again
+sudo tiBackup --set-web-password          # or set the admin password right here
 xdg-open https://localhost:8877           # or https://<server-ip>:8877 from the LAN
 ```
 
@@ -110,8 +112,9 @@ Check the services any time with `systemctl status tibackupd tibackup-web`.
   on first start. You normally configure everything through the **web UI**, but the
   files can also be edited by hand on headless servers.
 - **Web UI access** is gated by a login session. Set/reset the admin password with
-  `sudo tiBackup --set-web-password`; the first browser visit also offers a setup
-  screen while no password is set.
+  `sudo tiBackup --set-web-password`; while no password is set the browser shows a
+  setup page instead. That asks for a one-time code which only root can read: it is shown at
+  the end of the installation and by `sudo tiBackup --setup-code`.
 - **HTTPS by default.** On install the package generates a self-signed certificate at
   **`/etc/tibackup/pki/tibackup-web.{pem,key}`** and the UI is served over TLS
   on **all interfaces, port 8877** (`web/bind = 0.0.0.0`). Regenerate it (e.g. after a

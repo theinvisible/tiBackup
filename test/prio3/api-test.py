@@ -3,7 +3,7 @@
 #   - logs live under /var/log/tibackup (paths/logs)
 #   - the SMTP password is write-only (never returned; only password_set)
 #   - the mail From is configurable and "" keeps the stored password
-import json, os, ssl, sys, urllib.error, urllib.request, http.cookiejar
+import json, os, ssl, sys, urllib.error, urllib.request, http.cookiejar, subprocess
 
 PORT = os.environ.get("PORT", "8899")
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
@@ -28,8 +28,13 @@ def check(c, m):
     print(("  PASS  " if c else "  FAIL  ") + m)
     passed += 1 if c else 0; failed += 0 if c else 1
 
+def setup_code():
+    """The one-time code for the first-run setup; needs root, as in a real install."""
+    out = subprocess.check_output(["tiBackup", "--setup-code"], text=True, stderr=subprocess.DEVNULL)
+    return out.split("Setup code:")[1].split()[0]
+
 st = json.loads(call("GET", "/api/auth/status")[1])
-txt = call("POST", "/api/setup", {"password": "e2e-admin-pw"})[1] if st.get("setupRequired") \
+txt = call("POST", "/api/setup", {"password": "e2e-admin-pw", "code": setup_code()})[1] if st.get("setupRequired") \
       else call("POST", "/api/auth/login", {"password": "e2e-admin-pw"})[1]
 csrf = json.loads(txt)["csrf"]
 

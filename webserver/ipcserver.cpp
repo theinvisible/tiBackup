@@ -48,7 +48,9 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "webserver/apidispatcher.h"
 #include "webserver/apirouter.h"
 #include "webserver/auth/sessionstore.h"
+#include "webserver/auth/setupcode.h"
 #include "webserver/eventhub.h"
+#include "webserver/webconfig.h"
 
 namespace {
 
@@ -56,63 +58,6 @@ namespace {
 // purpose NOT the "tibackup" user: that one runs the pre/post-backup scripts and
 // may have been granted sudo rules by the admin.
 constexpr const char *kWebUser = "tibackup-web";
-
-struct WebConfig
-{
-    QString bind;
-    int     port = 8877;
-    QString docroot;
-    QString tlsCert;   // paths
-    QString tlsKey;
-
-    bool tls() const { return !tlsCert.isEmpty() && !tlsKey.isEmpty(); }
-};
-
-WebConfig readWebConfig()
-{
-    tiConfMain cfg;
-    WebConfig w;
-
-    w.docroot = cfg.getValue("web/docroot").toString();
-    if(w.docroot.isEmpty())
-        w.docroot = QStringLiteral("/var/lib/tibackup/www");
-
-    w.bind = cfg.getValue("web/bind").toString();
-    if(w.bind.isEmpty())
-        w.bind = QStringLiteral("127.0.0.1");
-
-    bool ok = false;
-    const int port = static_cast<int>(cfg.getValue("web/port").toUInt(&ok) & 0xFFFF);
-    if(ok && port != 0)
-        w.port = port;
-
-    // Dev/CI test overrides (only honoured when the env var is set), so the web UI
-    // can be exercised without editing the root-owned /etc/tibackup/main.conf.
-    if(qEnvironmentVariableIsSet("TIBACKUP_WEB_DOCROOT"))
-        w.docroot = qEnvironmentVariable("TIBACKUP_WEB_DOCROOT");
-    if(qEnvironmentVariableIsSet("TIBACKUP_WEB_PORT"))
-        w.port = static_cast<int>(qEnvironmentVariable("TIBACKUP_WEB_PORT").toUInt() & 0xFFFF);
-
-    w.tlsCert = cfg.getValue("web/tls_cert").toString();
-    w.tlsKey  = cfg.getValue("web/tls_key").toString();
-
-    // If no explicit cert/key are configured, fall back to the auto-generated
-    // self-signed pair under <config-dir>/pki (created by the package postinst or
-    // `tiBackup --regenerate-web-cert`). Only when BOTH files are actually present;
-    // explicit web/tls_cert + web/tls_key take precedence.
-    if(w.tlsCert.isEmpty() && w.tlsKey.isEmpty())
-    {
-        const QString confDir = QFileInfo(tibackup_config::mainConfigFile()).absolutePath();
-        const QString defCert = confDir + QStringLiteral("/pki/tibackup-web.pem");
-        const QString defKey  = confDir + QStringLiteral("/pki/tibackup-web.key");
-        if(QFile::exists(defCert) && QFile::exists(defKey))
-        {
-            w.tlsCert = defCert;
-            w.tlsKey  = defKey;
-        }
-    }
-    return w;
-}
 
 QString readPem(const QString &path)
 {
@@ -194,6 +139,10 @@ IpcServer::IpcServer(backupManager *manager, QObject *parent)
     qInfo("tiBackup waiting for the web UI process on %s", qPrintable(m_server->fullServerName()));
     std::cout << "tiBackup waiting for the web UI process on "
               << m_server->fullServerName().toStdString() << std::endl;
+
+    // Name the command, never the code itself.
+    if(!setupcode::ensure(cfg).isEmpty())
+        qInfo("tiBackup web UI: no admin password is set yet; get the code for the setup page with: sudo tiBackup --setup-code");
 
     // Plain HTTP on anything but loopback exposes the admin password and the
     // session cookie in clear text on the wire. Warn here so it shows up in the

@@ -64,11 +64,18 @@ def call(method, path, body=None):
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
 
+def setup_code():
+    """The one-time code of the host daemon started by run-e2e-daemon.sh (or set it yourself)."""
+    if os.environ.get("TIBACKUP_SETUP_CODE"):
+        return os.environ["TIBACKUP_SETUP_CODE"]
+    out = subprocess.check_output(["sudo", os.path.join(os.path.dirname(os.path.abspath(__file__)), "run-e2e-daemon.sh"), "setupcode"], text=True)
+    return out.split("Setup code:")[1].split()[0]
+
 def authenticate():
     global _csrf
     status = json.loads(call("GET", "/api/auth/status")[1])
     if status.get("setupRequired"):
-        st, txt = call("POST", "/api/setup", {"password": ADMIN_PW})
+        st, txt = call("POST", "/api/setup", {"password": ADMIN_PW, "code": setup_code()})
         if st != 200:
             sys.exit(f"setup failed: {st} {txt}")
     else:

@@ -52,6 +52,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "webserver/jsonmap.h"
 #include "webserver/auth/passwordhash.h"
 #include "webserver/auth/sessionstore.h"
+#include "webserver/auth/setupcode.h"
 
 namespace {
 
@@ -371,7 +372,7 @@ void ApiRouter::registerAuthRoutes()
         return jsonResp(o);
     });
 
-    // POST /api/setup (public, one-shot) --------------------------------------
+    // POST /api/setup {password, code} (public, one-shot) ----------------------
     m_dispatcher->route("/api/setup", Method::Post, [this](const ApiRequest &req) {
         tiConfMain cfg;
         if(!cfg.getValue("web/passhash").toString().isEmpty())
@@ -382,10 +383,25 @@ void ApiRouter::registerAuthRoutes()
         if(pw.size() < 8)
             return errResp(QStringLiteral("password must be at least 8 characters"), StatusCode::BadRequest);
 
+        // Only somebody with root access to this machine can know the code. Throttled
+        // apart from the login, so that neither locks the other.
+        const QString gate = QStringLiteral("setup ") + req.clientId;
+        if(!m_sessions->loginAllowed(gate))
+            return errResp(QStringLiteral("too many failed attempts, try again later"),
+                           StatusCode::TooManyRequests);
+        if(!setupcode::matches(body["code"].toString(), setupcode::pending(cfg)))
+        {
+            m_sessions->loginFailed(gate);
+            return errResp(QStringLiteral("wrong setup code; get it on the server with: sudo tiBackup --setup-code"),
+                           StatusCode::Forbidden);
+        }
+        m_sessions->loginSucceeded(gate);
+
         const QByteArray salt = passwordhash::generateSalt();
         cfg.setValue("web/salt", QString::fromLatin1(salt));
         cfg.setValue("web/passhash", passwordhash::hash(pw, salt));
         cfg.sync();
+        setupcode::clear();
 
         QString csrf;
         const QString token = m_sessions->createSession(&csrf);

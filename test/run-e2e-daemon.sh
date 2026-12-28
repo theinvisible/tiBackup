@@ -109,5 +109,6 @@ case "${1:-}" in
     detaillog) d="$CONF_DIR/logs/backup_detail"; f="$(ls -t "$d" 2>/dev/null | head -1)"
              echo "--- newest backup_detail: $f ---"; cat "$d/$f" 2>/dev/null || true ;;
     jobconf) for f in "$CONF_DIR"/jobs/*.conf; do echo "--- $f ---"; cat "$f" 2>/dev/null; done ;;
-    *)       echo "usage: $0 {start|stop|restart|status|logs}" >&2; exit 2 ;;
+    setupcode) "$BIN" --setup-code ;;   # for the first-run setup against a fresh config
+    *)       echo "usage: $0 {start|stop|restart|status|logs|setupcode}" >&2; exit 2 ;;
 esac

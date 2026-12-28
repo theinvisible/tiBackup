@@ -49,6 +49,10 @@ qt_add_executable(tiBackup
     webserver/auth/passwordhash.h
     webserver/auth/sessionstore.cpp
     webserver/auth/sessionstore.h
+    webserver/auth/setupcode.cpp
+    webserver/auth/setupcode.h
+    webserver/webconfig.cpp
+    webserver/webconfig.h
 )
 
 target_include_directories(tiBackup PRIVATE
@@ -128,6 +132,8 @@ if(BUILD_TESTING)
         # passwordhash lives in the daemon (not the lib), so compile it in directly.
         webserver/auth/passwordhash.cpp
         webserver/auth/passwordhash.h
+        webserver/auth/setupcode.cpp
+        webserver/auth/setupcode.h
     )
     target_include_directories(tst_prio1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(tst_prio1 PRIVATE
@@ -160,6 +166,10 @@ if(BUILD_TESTING)
         webserver/auth/passwordhash.h
         webserver/auth/sessionstore.cpp
         webserver/auth/sessionstore.h
+        webserver/auth/setupcode.cpp
+        webserver/auth/setupcode.h
+        webserver/webconfig.cpp
+        webserver/webconfig.h
     )
     target_include_directories(tst_webipc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(tst_webipc PRIVATE TIBACKUP_VERSION="${PROJECT_VERSION}")
