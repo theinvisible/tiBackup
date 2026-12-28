@@ -20,7 +20,7 @@ tibackup (0.9.4) unstable; urgency=medium
     and no password or login is sent until you confirm it. It is stored when you save
     the server. Servers that are already set up keep working without any changes.
 
- -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 22:00:00 +0100
+ -- Rene Hadler <rene@hadler.me>  Mon, 28 Dec 2026 09:56:49 +0100
 
 tibackup (0.9.3) unstable; urgency=medium
 
