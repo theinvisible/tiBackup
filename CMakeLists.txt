@@ -172,6 +172,11 @@ if(BUILD_TESTING)
     )
     add_test(NAME tst_webipc COMMAND tst_webipc)
 
+    # Which backup may run when.
+    qt_add_executable(tst_backupqueue tests/tst_backupqueue.cpp)
+    target_link_libraries(tst_backupqueue PRIVATE Qt6::Core Qt6::Test tiBackupLib::tiBackupLib)
+    add_test(NAME tst_backupqueue COMMAND tst_backupqueue)
+
     # A backup run from start to notification mail, with stand-ins for the tools.
     # The mailer has its own test because it waits for real timeouts (~30 s).
     foreach(_t tst_backupjob tst_mailer)

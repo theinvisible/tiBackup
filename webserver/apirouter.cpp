@@ -301,6 +301,7 @@ QString statusToString(backupManager::backupStatus s)
     case backupManager::backupStatus::finished: return QStringLiteral("finished");
     case backupManager::backupStatus::standby:  return QStringLiteral("standby");
     case backupManager::backupStatus::warning:  return QStringLiteral("warning");
+    case backupManager::backupStatus::waiting:  return QStringLiteral("waiting");
     }
     return QStringLiteral("standby");
 }
@@ -916,6 +917,10 @@ void ApiRouter::registerWriteRoutes()
             return errResp(QStringLiteral("job not found"), StatusCode::NotFound);
         if(!job.name.isEmpty() && job.name != name)
         {
+            // The run is known by its name, it would be lost (waiting) or untraceable.
+            const backupManager::backupStatus status = m_manager->getBackupStatus(name);
+            if(status == backupManager::backupStatus::running || status == backupManager::backupStatus::waiting)
+                return errResp(QStringLiteral("the job cannot be renamed while it is running or waiting"), StatusCode::Conflict);
             if(!validIdentifier(job.name))
                 return errResp(QStringLiteral("invalid job name"), StatusCode::BadRequest);
             if(!jobs.renameJob(name, job.name))
@@ -939,10 +944,12 @@ void ApiRouter::registerWriteRoutes()
         tiConfBackupJobs jobs;
         if(!jobs.removeJobByName(name))
             return errResp(QStringLiteral("delete failed"), StatusCode::NotFound);
+        m_manager->cancelWaiting(name);
         return okResp();
     });
 
     // POST /api/jobs/<name>/start --------------------------------------------
+    // "started": accepted; "queued": it waits because another backup uses the same disk.
     m_dispatcher->route("/api/jobs/<arg>/start", Method::Post,
         [this](const QString &name, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
@@ -951,7 +958,18 @@ void ApiRouter::registerWriteRoutes()
         QJsonObject o;
         o["ok"]      = true;
         o["started"] = started;
+        o["queued"]  = started && m_manager->getBackupStatus(name) == backupManager::backupStatus::waiting;
         return jsonResp(o);
+    });
+
+    // POST /api/jobs/<name>/cancel (only while it is waiting) -----------------
+    m_dispatcher->route("/api/jobs/<arg>/cancel", Method::Post,
+        [this](const QString &name, const ApiRequest &req) {
+        if(!isAuthed(req)) return unauthorized();
+        if(!csrfOk(req))   return forbidden();
+        if(!m_manager->cancelWaiting(name))
+            return errResp(QStringLiteral("the job is not waiting"), StatusCode::Conflict);
+        return okResp();
     });
 
     // POST /api/pbs (create) --------------------------------------------------
@@ -1379,6 +1397,8 @@ void ApiRouter::registerWriteRoutes()
         [this](const QString &uuid, const ApiRequest &req) {
         if(!isAuthed(req)) return unauthorized();
         if(!csrfOk(req))   return forbidden();
+        if(m_manager->isPartitionBusy(uuid))
+            return errResp(QStringLiteral("a backup to this drive is running"), StatusCode::Conflict);
         DeviceDiskPartition part = TiBackupLib::getPartitionByUUID(uuid);
         TiBackupLib lib;
         if(!lib.umountPartition(&part))

@@ -208,8 +208,17 @@ function app() {
     statusClass(s) { return "badge badge-" + s; },
 
     async startJob(name) {
-      try { await api.post("/api/jobs/" + encodeURIComponent(name) + "/start"); this.toast("Backup started: " + name); }
-      catch (e) { this.toast("Could not start: " + e.message, "error"); }
+      try {
+        const r = await api.post("/api/jobs/" + encodeURIComponent(name) + "/start");
+        if (!r.started) this.toast("Could not start: " + name, "error");
+        else this.toast(r.queued ? "Queued, another backup is using the drive: " + name : "Backup started: " + name);
+      } catch (e) { this.toast("Could not start: " + e.message, "error"); }
+    },
+    // Only a waiting job can be cancelled; it may have started in the meantime (409).
+    async cancelJob(name) {
+      try { await api.post("/api/jobs/" + encodeURIComponent(name) + "/cancel"); this.toast("Cancelled: " + name); }
+      catch (e) { this.toast("Could not cancel: " + e.message, "error"); }
+      this.loadDashboard(true);
     },
     async deleteJob(name) {
       if (!confirm("Delete backup job \"" + name + "\"?")) return;

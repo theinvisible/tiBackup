@@ -90,7 +90,8 @@ void DiskMain::onDiskAdded(DeviceDisk disk)
                 continue;
 
             qInfo() << "Starting backup on hotplug:" << job.name;
-            manager->startBackup(job.name);
+            // Several jobs for this disk run one after the other, see backupManager.
+            manager->startBackup(job.name, disk.devname);
         }
     }
 }

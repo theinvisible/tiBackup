@@ -94,7 +94,8 @@
                   <td class="small muted" x-text="j.device"></td>
                   <td><span :class="statusClass(j.status)" x-text="j.status"></span></td>
                   <td class="right nowrap">
-                    <button class="btn btn-ghost btn-sm" @click="startJob(j.name)" :disabled="j.status==='running'">Start</button>
+                    <button class="btn btn-ghost btn-sm" x-show="j.status!=='waiting'" @click="startJob(j.name)" :disabled="j.status==='running'">Start</button>
+                    <button class="btn btn-ghost btn-sm" x-show="j.status==='waiting'" @click="cancelJob(j.name)" title="Waiting for another backup to the same drive">Cancel</button>
                     <button class="btn btn-ghost btn-sm" @click="editJob(j.name)">Edit</button>
                     <button class="btn btn-ghost btn-sm danger" @click="deleteJob(j.name)">Delete</button>
                   </td>

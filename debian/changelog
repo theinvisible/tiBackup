@@ -4,6 +4,10 @@ tibackup (0.9.4) unstable; urgency=medium
     was not backed up completely, the new "warning" if the data is complete but
     something else needs attention. See tibackuplib 0.9.4 for this and for the fixes
     to notification mails and PBS archives.
+  * Backups to the same drive now run one after the other instead of all at once, e.g.
+    when several jobs start on hotplug; different drives are still backed up at the same
+    time. A job that has to wait is shown as "waiting" and can be cancelled. A drive
+    can no longer be unmounted from the web UI while a backup to it is running.
   * Security: jobs, SSH servers and paths are checked before they are saved. Values
     that ssh or rsync would take for an option are rejected; they allowed anyone
     logged in to the web UI to run commands as root.

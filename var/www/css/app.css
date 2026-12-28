@@ -200,6 +200,8 @@ input:focus, select:focus, textarea:focus {
 .badge-finished::before { background: var(--green); }
 .badge-failed   { background: var(--danger-soft); color: var(--danger); }
 .badge-failed::before   { background: var(--danger); }
+.badge-waiting  { background: var(--accent-soft); color: var(--muted); }
+.badge-waiting::before  { background: var(--accent); }
 .badge-warning  { background: var(--warn-soft); color: var(--warn); }
 .badge-warning::before  { background: var(--warn); }
 

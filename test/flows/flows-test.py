@@ -91,7 +91,7 @@ for _ in range(120):
     s, t = call("GET", "/api/jobs/e2e-sshjob")
     if s == 200:
         status = json.loads(t).get("status")
-        if status not in ("running", "standby"): break
+        if status not in ("running", "waiting", "standby"): break
 print("  ssh job final status:", status)
 check(status == "finished", "SSH job finished (mount + rsync-over-ssh ok): %r" % status)
 
@@ -105,10 +105,34 @@ call("POST", "/api/jobs/e2e-badjob/start")
 for _ in range(60):
     time.sleep(1)
     status = json.loads(call("GET", "/api/jobs/e2e-badjob")[1]).get("status")
-    if status not in ("running", "standby"): break
+    if status not in ("running", "waiting", "standby"): break
 check(status == "failed", "incomplete backup is reported as failed: %r" % status)
 mounted = json.loads(call("GET", "/api/devices/partition/" + UUID1)[1]).get("mounted")
 check(mounted is False, "drive is unmounted afterwards")
+
+# --- four jobs at once: three share a disk (two of them a partition), one does not ---
+# Before 0.9.4 q-first unmounted the drive while the script of q-script was running, and
+# the latter then backed up to the system disk and reported success.
+call("PUT", "/api/scripts", {"path": "slow.sh", "content": "#!/bin/sh\nsleep 5\n"})
+queue = {"q-first": (os.environ["UUID3A"], ""), "q-script": (os.environ["UUID3A"], "slow.sh"),
+         "q-other": (os.environ["UUID3B"], ""), "q-free": (UUID1, "slow.sh")}
+for n, (uuid, script) in queue.items():
+    call("POST", "/api/jobs", {"name": n, "device": "loop", "partition_uuid": uuid, "intervalType": 0,
+         "pbs": False, "ssh": False, "scriptBeforeBackup": script,
+         "backupdirs": [{"source": "/src-data/", "dest": "%MNTBACKUPDIR%/" + n}]})
+queued = [n for n in queue if json.loads(call("POST", "/api/jobs/%s/start" % n)[1]).get("queued")]
+check(len(queued) == 2 and "q-free" not in queued, "jobs for a busy disk are queued: %r" % queued)
+together, overlap = False, False
+for _ in range(300):
+    st = {j["name"]: j["status"] for j in json.loads(call("GET", "/api/jobs")[1]) if j["name"] in queue}
+    shared = [n for n in st if st[n] == "running" and n != "q-free"]
+    overlap = overlap or len(shared) > 1
+    together = together or (len(shared) == 1 and st["q-free"] == "running")
+    if not any(s in ("running", "waiting", "standby") for s in st.values()): break
+    time.sleep(0.1)
+check(not overlap, "never two backups on the same disk")
+check(together, "the other disk is backed up at the same time")
+check(all(s == "finished" for s in st.values()), "all of them finish: %r" % st)
 
 # --- hotplug job: created now, RUN automatically by the shell's re-attach ----------
 hpjob = {"name": "e2e-hpjob", "device": "loop", "partition_uuid": UUID2,

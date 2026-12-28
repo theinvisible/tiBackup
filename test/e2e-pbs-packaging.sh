@@ -122,7 +122,7 @@ for _ in range(240):
     s,txt=call("GET","/api/jobs/e2e-pbs-pkg")
     if s==200:
         status=json.loads(txt).get("status")
-        if status not in ("running","standby"): break
+        if status not in ("running","waiting","standby"): break
 print(status)
 PY
 )

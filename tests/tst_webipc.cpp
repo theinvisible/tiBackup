@@ -38,6 +38,7 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <stdexcept>
 
 #include "backupmanager.h"
+#include "backupqueue.h"
 #include "ipc/frame.h"
 #include "ticonf.h"
 #include "webserver/apidispatcher.h"
@@ -207,6 +208,7 @@ class IpcServerTest : public QObject
     Q_OBJECT
 private:
     std::unique_ptr<IpcServer> m_server;
+    backupManager *m_manager = nullptr;
 
     struct Conn
     {
@@ -243,7 +245,7 @@ private:
 private slots:
     void initTestCase()
     {
-        m_server = std::make_unique<IpcServer>(new backupManager(this));
+        m_server = std::make_unique<IpcServer>(m_manager = new backupManager(this));
         QVERIFY(m_server->isListening());
     }
 
@@ -353,6 +355,55 @@ private slots:
         QCOMPARE(test.header["status"].toInt(), 200);
         QCOMPARE(QJsonDocument::fromJson(test.body).object()["state"].toString(), "error");   // nobody on port 1
         QCOMPARE(tiConfSSHServers::instance()->getItemByUuid(uuid)->hostkey, key);
+    }
+
+    // Jobs without a drive end at once, so occupy the partition in the queue directly.
+    void waitingJobs()
+    {
+        BackupQueue *q = m_manager->findChild<BackupQueue *>();
+        QVERIFY(q);
+        q->add("blocker", "uuid-q", "");
+        QVERIFY(q->takeNext());
+
+        Conn c;
+        c.read();   // hello
+        const Frame login = c.request("POST", "/api/auth/login", {}, {}, "{\"password\":\"unit-test-pw\"}");
+        const QString token = login.header["session"].toObject()["token"].toString();
+        const QString csrf  = QJsonDocument::fromJson(login.body).object()["csrf"].toString();
+        const auto call = [&](const QString &method, const QString &path, const QJsonObject &body = {}) {
+            const Frame f = c.request(method, path, token, csrf, QJsonDocument(body).toJson());
+            QJsonObject o = QJsonDocument::fromJson(f.body).object();
+            o["http"] = f.header["status"];
+            return o;
+        };
+        const auto job = [](const QString &name) {
+            return QJsonObject{{"name", name}, {"partition_uuid", "uuid-q"}, {"backupdirs", QJsonArray()}};
+        };
+        for(const char *n : {"q1", "q2", "q3"})
+            QCOMPARE(call("POST", "/api/jobs", job(n))["http"].toInt(), 200);
+
+        const QJsonObject started = call("POST", "/api/jobs/q1/start");
+        QVERIFY(started["started"].toBool() && started["queued"].toBool());
+        QCOMPARE(call("GET", "/api/jobs/q1")["status"].toString(), "waiting");
+        QCOMPARE(call("POST", "/api/jobs/q1/start")["started"].toBool(), false);
+        QCOMPARE(call("PUT", "/api/jobs/q1", job("renamed"))["http"].toInt(), 409);
+        QCOMPARE(call("PUT", "/api/jobs/q1", job("q1"))["http"].toInt(), 200);
+        QCOMPARE(call("POST", "/api/devices/partition/uuid-q/umount")["http"].toInt(), 409);
+
+        QCOMPARE(c.request("POST", "/api/jobs/q1/cancel", token).header["status"].toInt(), 403);   // no CSRF
+        QCOMPARE(call("POST", "/api/jobs/q1/cancel")["http"].toInt(), 200);
+        QCOMPARE(call("GET", "/api/jobs/q1")["status"].toString(), "standby");
+        QCOMPARE(call("POST", "/api/jobs/q1/cancel")["http"].toInt(), 409);
+
+        // A deleted job leaves the queue, the next one gets its turn.
+        call("POST", "/api/jobs/q2/start");
+        call("POST", "/api/jobs/q3/start");
+        QCOMPARE(q->waitingBehind("blocker"), (QStringList{"q2", "q3"}));
+        QCOMPARE(call("DELETE", "/api/jobs/q2")["http"].toInt(), 200);
+        QCOMPARE(q->waitingBehind("blocker"), QStringList{"q3"});
+        m_manager->onBackupResult("blocker", tiBackupResult::Success);
+        QTRY_COMPARE(call("GET", "/api/jobs/q3")["status"].toString(), "failed");   // it ran, but there is no drive
+        QVERIFY(!q->isBusy("uuid-q"));
     }
 
     void misbehavingPeersAreDropped()

@@ -4,7 +4,7 @@
 //
 // Needs no root and no disk. rsync, umount, vma and proxmox-backup-client are stand-ins
 // (PATH points at a directory that holds nothing else), PBS and the mail server run
-// inside this process, and /proc plays the part of the mounted backup drive.
+// inside this process, and /dev/pts or (in a private namespace) a tmpfs plays the drive.
 
 #include <QCoreApplication>
 #include <QDir>
@@ -23,6 +23,11 @@
 #include <QUrlQuery>
 
 #include <memory>
+
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <unistd.h>
 
 #include "mocksmtp.h"
 #include "pbsclient.h"
@@ -49,6 +54,31 @@ QString readFile(const QString &path)
 {
     QFile f(path);
     return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+}
+
+// Become root of a private user + mount namespace, so that this test can mount and
+// unmount without privileges and without the rest of the system noticing. /mnt is
+// replaced by an empty directory of our own. Not available everywhere (containers).
+bool g_ownMounts = false;
+
+bool enterOwnMountNamespace()
+{
+    const uid_t uid = ::getuid();
+    const gid_t gid = ::getgid();
+    if(::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
+        return false;
+    const auto put = [](const char *path, const QByteArray &data) {
+        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        const bool ok = fd >= 0 && ::write(fd, data.constData(), size_t(data.size())) == data.size();
+        if(fd >= 0)
+            ::close(fd);
+        return ok;
+    };
+    return put("/proc/self/setgroups", "deny") &&
+           put("/proc/self/uid_map", "0 " + QByteArray::number(uid) + " 1") &&
+           put("/proc/self/gid_map", "0 " + QByteArray::number(gid) + " 1") &&
+           ::mount("none", "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
+           ::mount("tibackup-test", "/mnt", "tmpfs", 0, nullptr) == 0;
 }
 
 // Just enough of the PBS API. Records what clients send.
@@ -154,13 +184,21 @@ class BackupJobTest : public QObject
         j.umount_after_backup = false;
         return j;
     }
-    static tiBackupResult run(tiBackupJob &job, const QString &dev = "proc")
+    static tiBackupResult run(tiBackupJob &job, const QString &dev = "devpts")
     {
         DeviceDiskPartition p;
         p.name = dev;
         p.uuid = "TEST-UUID";
         p.type = "ext4";
         return job.runBackup(&p);
+    }
+    static DeviceDiskPartition fakeDrive()
+    {
+        DeviceDiskPartition p;
+        p.name = "/dev/tibfake";   // the mount stand-in turns this into a tmpfs
+        p.uuid = "TEST-UUID";
+        p.type = "ext4";
+        return p;
     }
     QString calls() const { return readFile(tmpPath("calls")); }
 
@@ -206,9 +244,11 @@ private slots:
         const QByteArray log = "echo \"$(/usr/bin/basename $0)|$*\" >> '" + tmpPath("calls").toUtf8() + "'\n";
         // The exit code is taken from the source path: .../rc23
         writeFile(bin + "/rsync", "#!/bin/bash\n" + log +
-                  "for a in \"$@\"; do case \"$a\" in */rc*) exit ${a##*/rc};; esac; done\n", true);
-        writeFile(bin + "/mount",  "#!/bin/bash\n" + log + "exit 32\n", true);
-        writeFile(bin + "/umount", "#!/bin/bash\n" + log + "exit 32\n", true);
+                  "for a in \"$@\"; do case \"$a\" in */rc*) exit ${a##*/rc};;"
+                  " /lazy*) /usr/bin/umount -l /mnt/TEST-UUID;; esac; done; exit 0\n", true);
+        writeFile(bin + "/mount",  "#!/bin/bash\n" + log +
+                  "[ \"$1\" = /dev/tibfake ] && exec /usr/bin/mount -t tmpfs \"$1\" \"$2\"\nexit 32\n", true);
+        writeFile(bin + "/umount", "#!/bin/bash\n" + log + "[ \"$1\" = /dev/pts ] && exit 32\nexec /usr/bin/umount \"$1\"\n", true);
         writeFile(bin + "/proxmox-backup-client", "#!/bin/bash\n" + log + R"(
 [[ "$2" == */103/* && "$3" == *.img ]] && { echo "simulated error"; exit 1; }
 case "$3" in
@@ -282,7 +322,7 @@ exit 0
         tiBackupJob j = makeJob("busy");
         j.umount_after_backup = true;
         QCOMPARE(run(j), tiBackupResult::Warning);
-        QVERIFY(calls().contains("umount|/proc"));
+        QVERIFY(calls().contains("umount|/dev/pts"));
         QVERIFY(m_smtp.data().contains("Do NOT detach"));
         QVERIFY(!m_smtp.data().contains("can now detach"));
 
@@ -299,6 +339,50 @@ exit 0
         QVERIFY(m_smtp.data().contains("[FAILED]"));
         QVERIFY(m_smtp.data().contains("NOT executed"));
         QVERIFY(!calls().contains("rsync"));
+    }
+    // ---- with a drive that can really be mounted and unmounted ----------------
+    void onlyTheLastJobReleasesTheDrive()
+    {
+        if(!g_ownMounts)
+            QSKIP("no user namespaces available");
+        tiBackupJob j = makeJob("first");
+        j.umount_after_backup = true;
+        j.backupdirs.insert("/a", "%MNTBACKUPDIR%/x");
+        DeviceDiskPartition p = fakeDrive();
+        tiBackupRunContext ctx;
+        ctx.waitingJobs = [] { return QStringList{ "second", "third" }; };
+        QCOMPARE(j.runBackup(&p, ctx), tiBackupResult::Success);
+        QVERIFY2(m_smtp.text().contains("Do NOT detach drive test drive yet") && m_smtp.text().contains("second, third"), m_smtp.text());
+        QVERIFY(!TiBackupLib().isMounted(&p));
+
+        m_smtp.clear();
+        QCOMPARE(j.runBackup(&p), tiBackupResult::Success);
+        QVERIFY2(m_smtp.text().contains("You can now detach drive test drive."), m_smtp.text());
+    }
+    void nothingIsWrittenBesideTheDrive()
+    {
+        if(!g_ownMounts)
+            QSKIP("no user namespaces available");
+        tiBackupJob j = makeJob("lost");
+        j.umount_after_backup = true;
+        // Each rsync run ends with the drive being gone; the order is not defined.
+        j.backupdirs.insert("/lazy1", "%MNTBACKUPDIR%/one");
+        j.backupdirs.insert("/lazy2", "%MNTBACKUPDIR%/two");
+        DeviceDiskPartition p = fakeDrive();
+        QCOMPARE(j.runBackup(&p), tiBackupResult::Failed);
+        QCOMPARE(calls().count("rsync|"), 1);
+        QCOMPARE(QDir("/mnt/TEST-UUID").entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
+        QVERIFY2(m_smtp.text().contains("unmounted or detached during the backup"), m_smtp.text());
+        QVERIFY(!m_smtp.text().contains("can now detach"));
+    }
+    void drivePulledOutWhileWaiting()
+    {
+        tiBackupJob j = makeJob("late");
+        j.partition_uuid = "00000000-no-such-partition";
+        tiBackupRunContext ctx;
+        ctx.waited = true;
+        QCOMPARE(j.runBackup(ctx), tiBackupResult::Failed);
+        QVERIFY(m_smtp.text().contains("[FAILED]") && m_smtp.text().contains("detached too early"));
     }
     void missingDriveSendsNoMail()
     {
@@ -544,6 +628,7 @@ exit 0
 
 int main(int argc, char *argv[])
 {
+    g_ownMounts = enterOwnMountNamespace();   // before any thread exists
     QTemporaryDir tmp;
     g_tmp = &tmp;
     qputenv("TIBACKUP_CONF", tmp.filePath("conf/main.conf").toLocal8Bit());

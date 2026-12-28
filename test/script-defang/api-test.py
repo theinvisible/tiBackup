@@ -76,7 +76,7 @@ for _ in range(120):
     s, t = call("GET", "/api/jobs/defang")
     if s == 200:
         status = json.loads(t).get("status")
-        if status not in ("running", "standby"): break
+        if status not in ("running", "waiting", "standby"): break
 print("  job final status:", status)
 check(status == "finished", "job finished (mount + rsync + script ok): %r" % status)
 

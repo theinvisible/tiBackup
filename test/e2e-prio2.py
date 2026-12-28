@@ -119,7 +119,7 @@ def test_failed_status():
         st, txt = call("GET", "/api/jobs/e2e-p2-fail")
         if st == 200:
             status = json.loads(txt).get("status")
-            if status not in ("running", "standby"):
+            if status not in ("running", "waiting", "standby"):
                 break
     check(status == "failed",
           f"job with an unattached partition ends 'failed' (got {status!r})")

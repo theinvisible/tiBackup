@@ -125,6 +125,9 @@ Check the services any time with `systemctl status tibackupd tibackup-web`.
 - **PBS and SSH servers** are only trusted once you confirm their identity: "Test
   connection" shows the certificate fingerprint or host key of an unknown or changed server.
   Compare it with the one on the server, confirm, and save. Until then no login is attempted.
+- **Several jobs, one drive:** backups to the same physical drive run one after the other,
+  different drives in parallel. A queued job is shown as `waiting` and can be cancelled. The
+  notification mails say when the drive can be detached, i.e. after the last one.
 - **Job status:** `finished` = everything is backed up; `warning` = the data is complete, but
   something needs attention (a script failed, the drive is still in use, files vanished during
   the run, a guest has no backup, the mail could not be sent); `failed` = the backup did not
